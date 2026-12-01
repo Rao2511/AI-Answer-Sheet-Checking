@@ -438,6 +438,46 @@ def delete_student_evaluation_by_file(session_id: str, filename: str) -> bool:
         return cursor.rowcount > 0
 
 
+def delete_student_evaluation(
+    session_id: str, student_name_or_id: str, source_filename: str = ""
+) -> bool:
+    """Deletes a single student's evaluation from a grading session."""
+    init_db()
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        if source_filename:
+            _exec(
+                cursor,
+                "DELETE FROM student_evaluations WHERE session_id = ? AND (student_name_or_id = ? OR source_filename = ?)",
+                (session_id, student_name_or_id, source_filename),
+                pg=pg,
+            )
+        else:
+            _exec(
+                cursor,
+                "DELETE FROM student_evaluations WHERE session_id = ? AND student_name_or_id = ?",
+                (session_id, student_name_or_id),
+                pg=pg,
+            )
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def delete_all_student_evaluations(session_id: str) -> bool:
+    """Deletes all student evaluations for a given grading session."""
+    init_db()
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(
+            cursor,
+            "DELETE FROM student_evaluations WHERE session_id = ?",
+            (session_id,),
+            pg=pg,
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+
+
 def save_uploaded_batch(
     session_id: str,
     answer_sheets: Optional[List[Any]] = None,

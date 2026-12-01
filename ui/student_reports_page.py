@@ -33,6 +33,9 @@ def render_student_reports_page():
     st.divider()
 
     # ── 1. Select Student ──────────────────────────────────────────────
+    if st.session_state.get("selected_student_report_idx", 0) >= len(students):
+        st.session_state["selected_student_report_idx"] = 0
+
     student_labels = []
     for idx, s in enumerate(students):
         pct = s.percentage if s.percentage is not None else s.compute_percentage()
@@ -65,6 +68,8 @@ def render_student_reports_page():
 
     # ── 2. Download Options ───────────────────────────────────────────
     pdf_bytes_map = st.session_state.get("pdf_bytes_map", {})
+    if not pdf_bytes_map and st.session_state.get("uploaded_pdfs"):
+        pdf_bytes_map = {p.name: p.getvalue() for p in st.session_state["uploaded_pdfs"]}
     from core.pdf_annotator import find_source_pdf
     matching_pdf = find_source_pdf(student, pdf_bytes_map)
 
@@ -112,7 +117,6 @@ def render_student_reports_page():
                 zf.writestr(f"{s_clean}_Report_Card.pdf", rc_bytes)
             except Exception:
                 pass
-            from core.pdf_annotator import find_source_pdf
             m_bytes = find_source_pdf(s_z, pdf_bytes_map)
             if m_bytes:
                 try:
@@ -128,6 +132,61 @@ def render_student_reports_page():
         mime="application/zip",
         use_container_width=True,
     )
+
+    act1, act2, act3 = st.columns(3)
+    with act1:
+        if matching_pdf:
+            if st.button("🔄 Re-Grade This Student", key=f"btn_sr_regrade_{selected_idx}", use_container_width=True):
+                api_key = st.session_state.get("api_key", "")
+                if not api_key:
+                    st.warning("🔑 Please enter your AI API Key in the sidebar first.")
+                else:
+                    try:
+                        from ui.grading_page import regrade_single_student
+                        provider = st.session_state.get("ai_provider", "Anthropic Claude")
+                        model_name = st.session_state.get("selected_model") or (
+                            "claude-sonnet-5-5" if "claude" in provider.lower() else "gemini-2.5-flash"
+                        )
+                        ws_id = st.session_state.get("workspace_id", "")
+                        src_fname = student.source_filename or f"{student_name.replace(' ', '_')}.pdf"
+                        rot = st.session_state.get(f"rot_offset_{src_fname}", 0)
+                        with st.spinner(f"Re-grading {student_name}..."):
+                            regrade_single_student(
+                                session=session,
+                                student_idx=selected_idx,
+                                pdf_bytes=matching_pdf,
+                                source_filename=src_fname,
+                                api_key=api_key,
+                                provider=provider,
+                                model_name=model_name,
+                                workspace_id=ws_id,
+                                rotation_offset=rot,
+                            )
+                        st.session_state["grading_session"] = session
+                        st.success(f"Re-graded {student_name}!")
+                        st.rerun()
+                    except Exception as re_err:
+                        st.error(f"Re-grade failed: {re_err}")
+        else:
+            st.caption("Upload PDF to re-grade this student")
+    with act2:
+        if st.button("🗑️ Delete This Student Report", key=f"btn_sr_delete_{selected_idx}", use_container_width=True):
+            from core.database import delete_student_evaluation
+            delete_student_evaluation(
+                session.session_id,
+                student_name,
+                student.source_filename or "",
+            )
+            session.student_results.pop(selected_idx)
+            st.session_state["grading_session"] = session
+            st.rerun()
+    with act3:
+        if st.button("🗑️ Delete All Student Reports", key="btn_sr_delete_all", use_container_width=True):
+            from core.database import delete_all_student_evaluations
+            delete_all_student_evaluations(session.session_id)
+            session.student_results = []
+            st.session_state["grading_session"] = session
+            st.rerun()
 
     st.divider()
 

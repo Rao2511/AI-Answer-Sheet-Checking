@@ -9,6 +9,47 @@ from core.grading_engine import grade_student_exam
 from core.pdf_annotator import find_source_pdf
 
 
+def regrade_single_student(
+    session,
+    student_idx: int,
+    pdf_bytes: bytes,
+    source_filename: str,
+    api_key: str,
+    provider: str,
+    model_name: str,
+    workspace_id: str = "",
+    rotation_offset: int = 0,
+):
+    """Re-grades a single student's answer sheet and updates both session and DB."""
+    from core.database import save_student_evaluation
+
+    old_res = session.student_results[student_idx]
+    pages = render_pdf_pages(
+        pdf_bytes,
+        dpi=180,
+        enhance_handwriting=True,
+        rotation_offset=rotation_offset,
+        mask_header_band=False,
+    )
+    new_res = grade_student_exam(
+        page_images=[p.image_bytes for p in pages],
+        rubric=session.exam_rubric,
+        api_key=api_key,
+        model_name=model_name,
+        workspace_id=workspace_id,
+        exam_total_marks=session.exam_rubric.total_marks,
+        provider=provider,
+        pages_per_request=4,
+        attach_images_to_grading=True,
+        grading_passes=2,
+    )
+    new_res.student_name_or_id = old_res.student_name_or_id
+    new_res.source_filename = source_filename or old_res.source_filename
+    session.student_results[student_idx] = new_res
+    save_student_evaluation(session.session_id, new_res)
+    return new_res
+
+
 def render_grading_page():
     """Renders the grading execution interface with real AI grading."""
     st.title("⚡ Execute Auto-Grading")
@@ -113,41 +154,11 @@ def render_grading_page():
             "only the first part will be sent to the AI. Make sure the rubric contains each question's text."
         )
 
-    with st.expander("⚙️ Grading settings & DPDP privacy", expanded=False):
-        g1, g2, g3 = st.columns(3)
-        with g1:
-            grading_passes = st.radio(
-                "Grading passes",
-                options=[1, 2],
-                index=1,
-                format_func=lambda n: "1 (cheaper)" if n == 1 else "2 (flags disagreements — recommended)",
-                key="cfg_grading_passes",
-            )
-        with g2:
-            concurrency = st.slider(
-                "Students graded in parallel", 1, 8, 3, key="cfg_concurrency",
-                help="Higher is faster but may hit your API rate limit.",
-            )
-        with g3:
-            pages_per_request = st.slider(
-                "Pages per transcription request", 1, 8, 4, key="cfg_pages_per_request",
-                help="Answers that continue across requests are stitched together automatically.",
-            )
-        c_opt1, c_opt2 = st.columns(2)
-        with c_opt1:
-            attach_images = st.checkbox(
-                "Also send page images to the grading step (helps with diagrams; costs more)",
-                value=True, key="cfg_attach_images",
-            )
-        with c_opt2:
-            mask_header_band = st.checkbox(
-                "DPDP Privacy: Mask top 14% header of Page 1 (hides student names before AI upload)",
-                value=False, key="cfg_mask_header_band",
-            )
-        st.caption(
-            f"Model is pinned to **{selected_model_name}** for every student in this run. "
-            "Student identities come from file names (roll numbers), never from personal names in prompts."
-        )
+    grading_passes = 2
+    concurrency = 3
+    pages_per_request = 4
+    attach_images = True
+    mask_header_band = False
 
     def _build_jobs():
         jobs_list = []
@@ -394,7 +405,10 @@ def render_grading_page():
                     except Exception:
                         pass
 
-        col_zip, _ = st.columns([1, 1])
+        if not pdf_bytes_map and pdfs:
+            pdf_bytes_map = {p.name: p.getvalue() for p in pdfs}
+
+        col_zip, col_del_all = st.columns([1, 1])
         with col_zip:
             st.download_button(
                 label="📦 Download All Student Reports (ZIP Bundle)",
@@ -403,11 +417,20 @@ def render_grading_page():
                 mime="application/zip",
                 use_container_width=True,
             )
+        with col_del_all:
+            if st.button("🗑️ Delete All Student Reports", key="btn_delete_all_reports_grade", use_container_width=True):
+                from core.database import delete_all_student_evaluations
+                delete_all_student_evaluations(session.session_id)
+                session.student_results = []
+                st.session_state["grading_session"] = session
+                st.session_state["selected_student_report_idx"] = 0
+                st.rerun()
 
-        st.markdown("##### 📄 Individual Student Sheet Downloads:")
-        for idx, res in enumerate(session.student_results):
+        st.markdown("##### 📄 Individual Student Sheet Downloads & Actions:")
+        for idx, res in enumerate(list(session.student_results)):
             s_name = res.student_name_or_id or f"Student_{idx + 1}"
             pct = res.percentage if res.percentage is not None else res.compute_percentage()
+            matching_pdf = find_source_pdf(res, pdf_bytes_map)
 
             with st.container():
                 st.markdown(
@@ -422,18 +445,18 @@ def render_grading_page():
                     unsafe_allow_html=True,
                 )
 
-                btn_c1, btn_c2 = st.columns(2)
+                btn_c1, btn_c2, btn_c3, btn_c4 = st.columns(4)
 
                 # 1. Diagnostic Report Card PDF
                 with btn_c1:
                     try:
                         rc_bytes = generate_student_report_card_pdf(res, session.exam_rubric)
                         st.download_button(
-                            label=f"📑 Report Card ({s_name})",
+                            label="📑 Report Card",
                             data=rc_bytes,
                             file_name=f"{s_name.replace(' ', '_')}_Report_Card.pdf",
                             mime="application/pdf",
-                            key=f"dl_grade_rc_{idx}",
+                            key=f"dl_grade_rc_{idx}_{s_name}",
                             use_container_width=True,
                         )
                     except Exception as e:
@@ -441,20 +464,59 @@ def render_grading_page():
 
                 # 2. Graded Answer Sheet PDF
                 with btn_c2:
-                    matching_pdf = find_source_pdf(res, pdf_bytes_map)
-
                     if matching_pdf:
                         try:
                             ann_pdf_bytes = annotate_graded_pdf(matching_pdf, res)
                             st.download_button(
-                                label=f"📝 Graded Sheet ({s_name})",
+                                label="📝 Graded Sheet",
                                 data=ann_pdf_bytes,
                                 file_name=f"{s_name.replace(' ', '_')}_Graded_Sheet.pdf",
                                 mime="application/pdf",
-                                key=f"dl_grade_ann_{idx}",
+                                key=f"dl_grade_ann_{idx}_{s_name}",
                                 use_container_width=True,
                             )
                         except Exception as e:
                             st.error(f"Annotation error: {e}")
                     else:
-                        st.caption("Original sheet PDF not cached")
+                        st.caption("PDF not cached")
+
+                # 3. Re-Grade Student
+                with btn_c3:
+                    if matching_pdf:
+                        if st.button("🔄 Re-Grade", key=f"btn_regrade_{idx}_{s_name}", use_container_width=True):
+                            try:
+                                src_fname = res.source_filename or f"{s_name.replace(' ', '_')}.pdf"
+                                rot = st.session_state.get(f"rot_offset_{src_fname}", 0)
+                                with st.spinner(f"Re-grading {s_name}..."):
+                                    regrade_single_student(
+                                        session=session,
+                                        student_idx=idx,
+                                        pdf_bytes=matching_pdf,
+                                        source_filename=src_fname,
+                                        api_key=api_key,
+                                        provider=provider,
+                                        model_name=selected_model_name,
+                                        workspace_id=ws_id,
+                                        rotation_offset=rot,
+                                    )
+                                st.session_state["grading_session"] = session
+                                st.success(f"Re-graded {s_name}!")
+                                st.rerun()
+                            except Exception as re_err:
+                                st.error(f"Re-grade failed: {re_err}")
+                    else:
+                        st.caption("Upload PDF to re-grade")
+
+                # 4. Delete Student Report
+                with btn_c4:
+                    if st.button("🗑️ Delete Report", key=f"btn_del_rep_{idx}_{s_name}", use_container_width=True):
+                        from core.database import delete_student_evaluation
+                        delete_student_evaluation(
+                            session.session_id,
+                            s_name,
+                            res.source_filename or "",
+                        )
+                        session.student_results.pop(idx)
+                        st.session_state["grading_session"] = session
+                        st.session_state["selected_student_report_idx"] = 0
+                        st.rerun()

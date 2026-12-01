@@ -528,3 +528,51 @@ def test_save_and_clear_api_key(tmp_path, monkeypatch):
     assert database.get_saved_api_key("Anthropic Claude", "prof_a") == ""
     assert database.get_saved_api_key("Anthropic Claude") == ""
 
+
+def test_delete_student_evaluations(tmp_path, monkeypatch):
+    from core import database
+    from core.models import GradingSession, StudentGradingResult, GradedQuestion, ExamRubric, QuestionRubric
+
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "test_del_eval.db"))
+    monkeypatch.setattr(database, "DATABASE_URL", "")
+    database.init_db()
+
+    rubric = ExamRubric(
+        exam_title="Midterm",
+        total_marks=10.0,
+        questions=[QuestionRubric(question_number="1", question_type="subjective", max_marks=10.0, model_answer="A")],
+    )
+    s1 = StudentGradingResult(
+        student_name_or_id="Roll 101",
+        source_filename="Roll_101.pdf",
+        total_marks_awarded=8.0,
+        total_max_marks=10.0,
+        percentage=80.0,
+        results=[GradedQuestion(question_number="1", marks_awarded=8.0, max_marks=10.0)],
+    )
+    s2 = StudentGradingResult(
+        student_name_or_id="Roll 102",
+        source_filename="Roll_102.pdf",
+        total_marks_awarded=6.0,
+        total_max_marks=10.0,
+        percentage=60.0,
+        results=[GradedQuestion(question_number="1", marks_awarded=6.0, max_marks=10.0)],
+    )
+    session = GradingSession(session_id="s_eval_del", exam_rubric=rubric, student_results=[s1, s2])
+    database.save_entire_grading_session(session)
+
+    loaded = database.load_full_session("s_eval_del")
+    assert len(loaded["grading_session"].student_results) == 2
+
+    # Delete single student evaluation
+    assert database.delete_student_evaluation("s_eval_del", "Roll 101", "Roll_101.pdf") is True
+    loaded2 = database.load_full_session("s_eval_del")
+    remaining = [r.student_name_or_id for r in loaded2["grading_session"].student_results]
+    assert remaining == ["Roll 102"]
+
+    # Delete all remaining student evaluations
+    assert database.delete_all_student_evaluations("s_eval_del") is True
+    loaded3 = database.load_full_session("s_eval_del")
+    assert loaded3["grading_session"] is None or loaded3["grading_session"].student_results == []
+
+
