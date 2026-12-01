@@ -643,6 +643,20 @@ def get_review_log(session_id: str) -> List[Dict[str, Any]]:
         return [dict(r) for r in cursor.fetchall()]
 
 
+def get_recent_review_logs(limit: int = 50) -> List[Dict[str, Any]]:
+    """Returns recent manual review log entries across all sessions."""
+    init_db()
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(
+            cursor,
+            "SELECT * FROM review_log ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+            pg=pg,
+        )
+        return [dict(r) for r in cursor.fetchall()]
+
+
 # ─── Batch Job Persistence (Overnight Batch API) ─────────────────────────────
 
 def save_batch_job(

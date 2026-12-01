@@ -452,5 +452,17 @@ def test_faculty_authentication(tmp_path, monkeypatch):
     auth.set_user_active("drrao", True)
     assert auth.authenticate_user("drrao", "newpass456") is not None
 
+    auth.update_user_profile("drrao", "Prof. Bhavinhya Rao", email="b.rao@upgrad.com")
+    auth.set_user_role("drrao", "faculty")
+    prof = auth.get_user("drrao")
+    assert prof["full_name"] == "Prof. Bhavinhya Rao" and prof["email"] == "b.rao@upgrad.com" and prof["role"] == "faculty"
+
     assert auth.delete_user("drrao") is True
     assert auth.count_users() == 0
+
+    monkeypatch.setenv("ADMIN_USERNAME", "superadmin")
+    monkeypatch.setenv("ADMIN_PASSWORD", "AdminPass99")
+    monkeypatch.setenv("ADMIN_NAME", "System Admin")
+    assert auth.ensure_admin_from_env() is True
+    assert auth.authenticate_user("superadmin", "AdminPass99")["role"] == "admin"
+

@@ -190,3 +190,89 @@ def delete_user(username: str) -> bool:
         _exec(cursor, "DELETE FROM users WHERE username = ?", (clean_user,), pg=pg)
         conn.commit()
         return cursor.rowcount > 0
+
+
+def get_user(username: str) -> Optional[Dict[str, Any]]:
+    """Fetches a single user's profile (without password_hash)."""
+    init_db()
+    clean_user = (username or "").strip().lower()
+    if not clean_user:
+        return None
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(
+            cursor,
+            "SELECT username, full_name, email, role, is_active, created_at, last_login_at FROM users WHERE username = ?",
+            (clean_user,),
+            pg=pg,
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def update_user_profile(username: str, full_name: str, email: str = "") -> bool:
+    """Updates a user's display name and email."""
+    init_db()
+    clean_user = (username or "").strip().lower()
+    clean_name = (full_name or "").strip()
+    if not clean_name:
+        raise ValueError("Full name cannot be empty.")
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(
+            cursor,
+            "UPDATE users SET full_name = ?, email = ? WHERE username = ?",
+            (clean_name, (email or "").strip(), clean_user),
+            pg=pg,
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def set_user_role(username: str, role: str) -> bool:
+    """Updates a user's role ('admin' or 'faculty')."""
+    if role not in ("admin", "faculty"):
+        raise ValueError("Role must be 'admin' or 'faculty'.")
+    init_db()
+    clean_user = (username or "").strip().lower()
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(
+            cursor,
+            "UPDATE users SET role = ? WHERE username = ?",
+            (role, clean_user),
+            pg=pg,
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def ensure_admin_from_env() -> bool:
+    """
+    If no users exist and ADMIN_USERNAME + ADMIN_PASSWORD are provided via env or st.secrets,
+    seeds the initial admin profile automatically.
+    """
+    import os
+    if count_users() > 0:
+        return False
+
+    def _cfg(name: str) -> str:
+        val = os.getenv(name, "").strip()
+        if not val:
+            try:
+                import streamlit as st
+                if hasattr(st, "secrets"):
+                    val = str(st.secrets.get(name, "") or "").strip()
+            except Exception:
+                val = ""
+        return val
+
+    u = _cfg("ADMIN_USERNAME")
+    p = _cfg("ADMIN_PASSWORD")
+    if not u or not p:
+        return False
+    name = _cfg("ADMIN_NAME") or "Administrator"
+    email = _cfg("ADMIN_EMAIL")
+    create_user(u, p, name, email=email, role="admin")
+    return True
+
