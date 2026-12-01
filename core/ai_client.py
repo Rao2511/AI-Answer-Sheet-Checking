@@ -237,165 +237,169 @@ def _clean_json_str(text: str, validator=None) -> str:
     return repair_truncated_json(text, validator=validator)
 
 
+class TruncatedOutputError(RuntimeError):
+    """Raised when the model stopped because it hit the output-token limit."""
+
+
+def _inline_json_refs(schema: dict) -> dict:
+    """Inlines $ref/$defs so the schema is self-contained (safest for tool input_schema)."""
+    defs = schema.get("$defs", {}) or schema.get("definitions", {})
+
+    def resolve(node):
+        if isinstance(node, dict):
+            if "$ref" in node:
+                name = node["$ref"].split("/")[-1]
+                target = dict(defs.get(name, {}))
+                extra = {k: v for k, v in node.items() if k != "$ref"}
+                target.update(extra)
+                return resolve(target)
+            return {k: resolve(v) for k, v in node.items() if k not in ("$defs", "definitions")}
+        if isinstance(node, list):
+            return [resolve(x) for x in node]
+        return node
+
+    return resolve(schema)
+
+
+def _claude_client(api_key: str, workspace_id: Optional[str] = None):
+    import os
+    import anthropic
+
+    resolved_ws = (workspace_id or "").strip() or os.getenv("ANTHROPIC_WORKSPACE_ID", "").strip()
+    client_kwargs = {"api_key": api_key.strip(), "max_retries": 0, "timeout": 600}
+    if resolved_ws:
+        client_kwargs["default_headers"] = {"anthropic-workspace-id": resolved_ws}
+    return anthropic.Anthropic(**client_kwargs)
+
+
+def _raise_if_fatal_claude_error(err_str: str, e: Exception) -> None:
+    low = err_str.lower()
+    if "anthropic-workspace-id" in low or ("workspace" in low and "header" in low):
+        raise RuntimeError(
+            f"Anthropic Workspace ID is required: {err_str}\n\n"
+            "💡 Use a Workspace-scoped API key created in Anthropic Console (Workspaces > Select Workspace > API Keys)."
+        )
+    if any(k in low for k in ["credit balance", "balance is too low", "purchase credits", "plans & billing", "insufficient_quota"]):
+        raise RuntimeError(
+            f"Anthropic credit balance is too low.\nDetails: {err_str}\n\n"
+            "💡 Add API credits at https://console.anthropic.com/settings/plans"
+        )
+    if any(k in low for k in ["authentication_error", "status_code: 401", "error code: 401", "invalid x-api-key"]):
+        raise RuntimeError(f"Anthropic Claude API Key is invalid: {e}")
+    if "permission_denied" in low or "status_code: 403" in low or "error code: 403" in low:
+        raise RuntimeError(f"Anthropic Permission Denied: {err_str}")
+
+
+def _is_transient(err_str: str) -> bool:
+    low = err_str.lower()
+    return any(t in low for t in [
+        "429", "rate_limit", "529", "overloaded", "timeout", "timed out", "temporarily",
+        "503", "unavailable", "high demand", "resource_exhausted", "rate limit", "connection",
+    ])
+
+
 def _call_claude_multimodal(
     api_key: str,
     prompt: str,
     images: List[bytes],
     response_schema: Type[BaseModel],
     preferred_model: str = "claude-sonnet-5-5",
-    max_retries: int = 3,
+    max_retries: int = 4,
     workspace_id: Optional[str] = None,
+    system_prompt: Optional[str] = None,
+    max_tokens: int = 16000,
+    allow_model_fallback: bool = False,
 ) -> str:
-    """Invokes Anthropic Claude with multimodal image vision and JSON schema output."""
-    import os
-    import anthropic
+    """
+    Invokes Claude with images and returns JSON matching `response_schema`.
 
-    resolved_ws = (workspace_id or "").strip() or os.getenv("ANTHROPIC_WORKSPACE_ID", "").strip()
-    client_kwargs = {"api_key": api_key}
-    if resolved_ws:
-        client_kwargs["default_headers"] = {"anthropic-workspace-id": resolved_ws}
-    client = anthropic.Anthropic(**client_kwargs)
+    - Uses forced tool use, so the output is schema-shaped JSON (no fragile text parsing).
+    - `system_prompt` (e.g. rubric + question paper) is marked for prompt caching: it is
+      identical for every student, so later students cost much less.
+    - Raises TruncatedOutputError instead of silently "repairing" cut-off output.
+    - Pins the model: no silent switch to another model unless allow_model_fallback=True.
+    """
+    client = _claude_client(api_key, workspace_id)
 
     content_blocks = []
-    # Add page images
     for img_bytes in images:
         b64_data = base64.b64encode(img_bytes).decode("utf-8")
         mime = "image/jpeg" if img_bytes[:2] == b"\xff\xd8" else "image/png"
         content_blocks.append({
             "type": "image",
-            "source": {
-                "type": "base64",
-                "media_type": mime,
-                "data": b64_data,
-            }
+            "source": {"type": "base64", "media_type": mime, "data": b64_data},
         })
-
-    schema_json = json.dumps(response_schema.model_json_schema(), indent=2)
-    instructions = (
-        f"{prompt}\n\n"
-        "### STRICT OUTPUT FORMAT INSTRUCTION:\n"
-        "You must respond with a single valid JSON object that strictly adheres to the following JSON Schema:\n"
-        f"```json\n{schema_json}\n```\n"
-        "Do not include any greeting, preamble, explanation outside JSON, or conversational markdown. "
-        "Output ONLY the JSON object starting with '{' and ending with '}'."
-    )
     content_blocks.append({
         "type": "text",
-        "text": instructions,
+        "text": prompt + "\n\nSubmit your answer by calling the `submit_result` tool.",
     })
 
-    # Fetch available models if possible or use fallback list
-    available_remotes = []
-    try:
-        available_remotes = [m.id for m in client.models.list()]
-    except Exception as e:
-        _safe_log(f"[AI_CLIENT] Could not fetch remote models in _call_claude_multimodal: {e}")
+    tool = {
+        "name": "submit_result",
+        "description": "Submit the structured result.",
+        "input_schema": _inline_json_refs(response_schema.model_json_schema()),
+    }
 
     models_to_try = [preferred_model]
-    if available_remotes:
-        sonnets = [m for m in available_remotes if "sonnet" in m]
-        opus = [m for m in available_remotes if "opus" in m]
-        haikus = [m for m in available_remotes if "haiku" in m]
-        ordered_remotes = sonnets + opus + haikus + [m for m in available_remotes if m not in sonnets + opus + haikus]
-        for m in ordered_remotes:
-            if m not in models_to_try:
-                models_to_try.append(m)
-    for m in CLAUDE_MODELS:
-        if m not in models_to_try:
-            models_to_try.append(m)
+    if allow_model_fallback:
+        models_to_try += [m for m in CLAUDE_MODELS if m != preferred_model]
 
     model_errors = {}
     for model_name in models_to_try:
+        tokens = max_tokens
         for attempt in range(1, max_retries + 1):
             try:
                 create_kwargs = {
                     "model": model_name,
-                    "max_tokens": 16384,
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": content_blocks,
-                        }
-                    ],
+                    "max_tokens": tokens,
+                    "messages": [{"role": "user", "content": content_blocks}],
+                    "tools": [tool],
+                    "tool_choice": {"type": "tool", "name": "submit_result"},
                 }
-                # Temperature is deprecated on Claude 5/4.5+ adaptive models. Only pass for legacy models if not deprecated.
+                if system_prompt:
+                    create_kwargs["system"] = [{
+                        "type": "text",
+                        "text": system_prompt,
+                        "cache_control": {"type": "ephemeral"},
+                    }]
                 if any(legacy in model_name for legacy in ["claude-3-", "claude-2"]):
-                    create_kwargs["temperature"] = 0.1
+                    create_kwargs["temperature"] = 0.0
 
-                try:
-                    message = client.messages.create(**create_kwargs)
-                except Exception as call_err:
-                    if "temperature" in str(call_err).lower() and "deprecated" in str(call_err).lower():
-                        # Retry immediately without temperature
-                        create_kwargs.pop("temperature", None)
-                        message = client.messages.create(**create_kwargs)
-                    else:
-                        raise call_err
+                message = client.messages.create(**create_kwargs)
 
-                if message and message.content:
-                    full_text = "".join(
-                        block.text for block in message.content if hasattr(block, "text")
+                if getattr(message, "stop_reason", "") == "max_tokens":
+                    if tokens < 32000:
+                        tokens = min(tokens * 2, 32000)
+                        _safe_log(f"[AI_CLIENT] '{model_name}' hit max_tokens; retrying with {tokens}.")
+                        continue
+                    raise TruncatedOutputError(
+                        f"Model '{model_name}' output was cut off at {tokens} tokens. "
+                        "Try fewer pages per request."
                     )
-                    stop_reason = getattr(message, "stop_reason", "")
-                    if stop_reason == "max_tokens":
-                        _safe_log(f"[AI_CLIENT] Notice: Model '{model_name}' reached max_tokens limit. Auto-repairing JSON...")
 
-                    clean_json = _clean_json_str(full_text, validator=response_schema.model_validate_json)
-                    try:
-                        response_schema.model_validate_json(clean_json)
-                        return clean_json
-                    except Exception as val_err:
-                        _safe_log(f"[AI_CLIENT] Model '{model_name}' schema parse warning ({val_err}). Applying aggressive repair...")
-                        repaired = repair_truncated_json(full_text, validator=response_schema.model_validate_json)
-                        response_schema.model_validate_json(repaired)
-                        return repaired
+                tool_inputs = [b.input for b in message.content if getattr(b, "type", "") == "tool_use"]
+                if not tool_inputs:
+                    raise RuntimeError("Claude did not return a structured result.")
+                payload = json.dumps(tool_inputs[0])
+                response_schema.model_validate_json(payload)
+                return payload
 
-                raise RuntimeError("Claude returned an empty response.")
+            except TruncatedOutputError:
+                raise
             except Exception as e:
                 err_str = str(e)
                 model_errors[model_name] = err_str
-                _safe_log(f"[AI_CLIENT] Claude model '{model_name}' (attempt {attempt}/{max_retries}) error: {err_str}")
-
-                # Immediate halts:
-                # 1. Workspace header required error
-                if "anthropic-workspace-id" in err_str.lower() or ("workspace" in err_str.lower() and "header" in err_str.lower()):
-                    raise RuntimeError(
-                        f"Anthropic Workspace ID is required: {err_str}\n\n"
-                        "💡 To fix this:\n"
-                        "Use a Workspace-scoped API key created in Anthropic Console (Workspaces > Select Workspace > API Keys)."
-                    )
-
-                # 2. Credit balance too low error
-                if any(k in err_str.lower() for k in ["credit balance", "balance is too low", "purchase credits", "plans & billing", "insufficient_quota"]):
-                    raise RuntimeError(
-                        f"Anthropic Account Balance Error: Your Anthropic credit balance is too low to use Claude.\n"
-                        f"Details: {err_str}\n\n"
-                        "💡 To fix this: Add API credits in your Anthropic Console at https://console.anthropic.com/settings/plans"
-                    )
-
-                # 3. Invalid auth error
-                if any(k in err_str.lower() for k in ["authentication_error", "status_code: 401", "error code: 401", "invalid x-api-key"]):
-                    raise RuntimeError(f"Anthropic Claude API Key is invalid: {e}")
-
-                # 4. Actual Permission Denied (403 status code, NOT model dates like 20240307)
-                if "permission_denied" in err_str.lower() or "status_code: 403" in err_str.lower() or "error code: 403" in err_str.lower():
-                    raise RuntimeError(f"Anthropic Permission Denied: Your API key does not have permission for this workspace/resource. ({err_str})")
-
-                is_transient = any(
-                    token in err_str.lower()
-                    for token in ["429", "rate_limit", "529", "overloaded", "timeout", "temporarily"]
-                )
-                if is_transient and attempt < max_retries:
-                    time.sleep(2 ** attempt + random.uniform(0.5, 1.5))
+                _safe_log(f"[AI_CLIENT] Claude '{model_name}' attempt {attempt}/{max_retries}: {err_str[:300]}")
+                _raise_if_fatal_claude_error(err_str, e)
+                if attempt < max_retries and (_is_transient(err_str) or "validation" in err_str.lower()):
+                    time.sleep(min(2 ** attempt, 30) + random.uniform(0.5, 1.5))
                     continue
-                else:
-                    break
+                break
 
-    # Format helpful breakdown of all model attempts
-    error_summary = "\n".join([f"• [{m}]: {err}" for m, err in model_errors.items()])
+    error_summary = "\n".join([f"• [{m}]: {err[:400]}" for m, err in model_errors.items()])
     raise RuntimeError(
-        f"Claude evaluation failed across all models ({len(models_to_try)} attempted):\n{error_summary}\n\n"
-        "💡 Tip: Use the '🔌 Test API Connection' button in the sidebar to verify which models are available on your Anthropic account."
+        f"Claude evaluation failed with model(s) {models_to_try}:\n{error_summary}\n\n"
+        "💡 The model is pinned per exam for consistency. Use '🔌 Test API Connection' to check which models your account can use."
     )
 
 
@@ -405,71 +409,73 @@ def _call_gemini_multimodal(
     images: List[bytes],
     response_schema: Type[BaseModel],
     preferred_model: str = "gemini-2.5-flash",
-    max_retries_per_model: int = 3,
-    temperature: float = 0.1,
+    max_retries_per_model: int = 4,
+    temperature: float = 0.0,
+    system_prompt: Optional[str] = None,
+    max_tokens: int = 32000,
+    allow_model_fallback: bool = False,
 ) -> str:
-    """Invokes Google Gemini with multimodal vision and response_schema."""
+    """Invokes Gemini with images and response_schema. Pinned model; fails on truncation."""
     client = genai.Client(api_key=api_key)
 
     contents = [prompt]
     for img_bytes in images:
         mime = "image/jpeg" if img_bytes[:2] == b"\xff\xd8" else "image/png"
-        contents.append(
-            types.Part.from_bytes(data=img_bytes, mime_type=mime)
-        )
+        contents.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
 
-    # Dynamic model discovery
-    available = get_available_models(api_key, provider="Google Gemini")
     models_to_try = [preferred_model]
-    for m in available:
-        if m not in models_to_try:
-            models_to_try.append(m)
+    if allow_model_fallback:
+        models_to_try += [m for m in get_available_models(api_key, provider="Google Gemini") if m != preferred_model]
 
     model_errors = {}
     for model_name in models_to_try:
         for attempt in range(1, max_retries_per_model + 1):
             try:
+                cfg = dict(
+                    response_mime_type="application/json",
+                    response_schema=response_schema,
+                    temperature=temperature,
+                    max_output_tokens=max_tokens,
+                )
+                if system_prompt:
+                    cfg["system_instruction"] = system_prompt
                 response = client.models.generate_content(
                     model=model_name,
                     contents=contents,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=response_schema,
-                        temperature=temperature,
-                    ),
+                    config=types.GenerateContentConfig(**cfg),
                 )
-                # Extract text safely
-                text = None
-                if hasattr(response, "text") and response.text:
-                    text = response.text
-                elif hasattr(response, "candidates") and response.candidates:
-                    parts = response.candidates[0].content.parts
-                    text = "".join(p.text for p in parts if hasattr(p, "text") and p.text)
-
-                if text:
-                    clean_json = _clean_json_str(text)
-                    response_schema.model_validate_json(clean_json)
-                    return clean_json
-                raise RuntimeError(f"Model {model_name} returned an empty response body.")
+                cand = response.candidates[0] if getattr(response, "candidates", None) else None
+                finish = str(getattr(cand, "finish_reason", "") or "")
+                if "MAX_TOKENS" in finish.upper():
+                    raise TruncatedOutputError(
+                        f"Gemini model '{model_name}' output was cut off (MAX_TOKENS). Try fewer pages per request."
+                    )
+                text = getattr(response, "text", None)
+                if not text and cand is not None:
+                    text = "".join(p.text for p in cand.content.parts if getattr(p, "text", None))
+                if not text:
+                    raise RuntimeError(f"Model {model_name} returned an empty response body (finish_reason={finish}).")
+                clean_json = text.strip()
+                if clean_json.startswith("```"):
+                    clean_json = clean_json.strip("`")
+                    clean_json = clean_json[clean_json.find("{"):]
+                response_schema.model_validate_json(clean_json)
+                return clean_json
+            except TruncatedOutputError:
+                raise
             except Exception as e:
                 err_str = str(e)
                 model_errors[model_name] = err_str
-
-                if any(k in err_str.lower() for k in ["invalid api key", "unauthenticated", "401"]):
+                if any(k in err_str.lower() for k in ["invalid api key", "unauthenticated", "api_key_invalid", "401"]):
                     raise RuntimeError(f"Gemini API Key is invalid: {e}")
-
-                is_transient = any(
-                    k in err_str.lower()
-                    for k in ["503", "unavailable", "high demand", "429", "resource_exhausted", "rate limit", "timeout"]
-                )
-                if is_transient and attempt < max_retries_per_model:
-                    time.sleep(2 ** attempt + random.uniform(0.5, 1.5))
+                if attempt < max_retries_per_model and (_is_transient(err_str) or "validation" in err_str.lower()):
+                    time.sleep(min(2 ** attempt, 30) + random.uniform(0.5, 1.5))
                     continue
-                else:
-                    break
+                break
 
-    error_summary = "; ".join([f"[{m}]: {err[:100]}" for m, err in model_errors.items()])
-    raise RuntimeError(f"All Gemini models failed. Errors: {error_summary}")
+    error_summary = "; ".join([f"[{m}]: {err[:200]}" for m, err in model_errors.items()])
+    raise RuntimeError(f"Gemini evaluation failed with model(s) {models_to_try}. Errors: {error_summary}")
+
 
 
 def _call_ollama_multimodal(
@@ -580,31 +586,39 @@ def generate_content_with_fallback(
     provider: Optional[str] = None,
     workspace_id: Optional[str] = None,
     endpoint: Optional[str] = None,
+    system_prompt: Optional[str] = None,
+    max_tokens: Optional[int] = None,
+    allow_model_fallback: bool = False,
 ) -> str:
     """
-    Main entry point for AI evaluation. Automatically selects between Anthropic Claude,
-    Google Gemini, or Local Offline (Ollama) based on provider setting or API key.
+    Main entry point for structured AI calls. Selects Claude, Gemini or local Ollama.
+
+    The chosen model is used as-is (no silent fallback to other models) so that every
+    student in an exam is graded by the same model. Set allow_model_fallback=True only
+    for non-grading utilities.
     """
     images = images or []
 
-    # 1. Local Offline (Ollama / Local ML)
     if is_local_provider(provider, api_key):
         model = preferred_model or "qwen2.5-vl:7b"
         if "claude" in model.lower() or "gemini" in model.lower():
             model = "qwen2.5-vl:7b"
+        full_prompt = f"{system_prompt}\n\n{prompt}" if system_prompt else prompt
         return _call_ollama_multimodal(
-            prompt=prompt,
+            prompt=full_prompt,
             images=images,
             response_schema=response_schema,
             preferred_model=model,
             endpoint=endpoint or DEFAULT_OLLAMA_ENDPOINT,
         )
 
-    # 2. Anthropic Claude
     if is_claude_key(api_key, provider):
         model = preferred_model or "claude-sonnet-5-5"
-        if "gemini" in model.lower() or "qwen" in model.lower() or "llama" in model.lower():
+        if any(k in model.lower() for k in ["gemini", "qwen", "llama"]):
             model = "claude-sonnet-5-5"
+        kwargs = {}
+        if max_tokens:
+            kwargs["max_tokens"] = max_tokens
         return _call_claude_multimodal(
             api_key=api_key,
             prompt=prompt,
@@ -612,20 +626,40 @@ def generate_content_with_fallback(
             response_schema=response_schema,
             preferred_model=model,
             workspace_id=workspace_id,
+            system_prompt=system_prompt,
+            allow_model_fallback=allow_model_fallback,
+            **kwargs,
         )
 
-    # 3. Google Gemini
-    else:
-        model = preferred_model or "gemini-2.5-flash"
-        if "claude" in model.lower() or "qwen" in model.lower() or "llama" in model.lower():
-            model = "gemini-2.5-flash"
-        return _call_gemini_multimodal(
-            api_key=api_key,
-            prompt=prompt,
-            images=images,
-            response_schema=response_schema,
-            preferred_model=model,
-        )
+    model = preferred_model or "gemini-2.5-flash"
+    if any(k in model.lower() for k in ["claude", "qwen", "llama"]):
+        model = "gemini-2.5-flash"
+    kwargs = {}
+    if max_tokens:
+        kwargs["max_tokens"] = max_tokens
+    return _call_gemini_multimodal(
+        api_key=api_key,
+        prompt=prompt,
+        images=images,
+        response_schema=response_schema,
+        preferred_model=model,
+        system_prompt=system_prompt,
+        allow_model_fallback=allow_model_fallback,
+        **kwargs,
+    )
+
+
+def resolve_model_name(api_key: str, provider: Optional[str], preferred_model: Optional[str]) -> str:
+    """Returns the exact model name that generate_content_with_fallback will use."""
+    if is_local_provider(provider, api_key):
+        m = preferred_model or "qwen2.5-vl:7b"
+        return "qwen2.5-vl:7b" if any(k in m.lower() for k in ["claude", "gemini"]) else m
+    if is_claude_key(api_key, provider):
+        m = preferred_model or "claude-sonnet-5-5"
+        return "claude-sonnet-5-5" if any(k in m.lower() for k in ["gemini", "qwen", "llama"]) else m
+    m = preferred_model or "gemini-2.5-flash"
+    return "gemini-2.5-flash" if any(k in m.lower() for k in ["claude", "qwen", "llama"]) else m
+
 
 
 def test_api_connection(

@@ -198,6 +198,32 @@ def generate_report_bytes(session: GradingSession) -> Tuple[bytes, bytes]:
             
     auto_width(ws_analytics)
 
+    # Sheet 4: Question Detail (audit trail — one row per student per question)
+    ws_detail = wb.create_sheet(title="Question Detail")
+    ws_detail.append([
+        "Student ID/Name", "Source File", "Question", "Attempted", "AI Marks", "Final Marks",
+        "Max Marks", "Reviewed By", "Review Note", "Pending Review Reasons", "Model", "Prompt Version",
+    ])
+    for result in session.student_results:
+        for q_res in result.results:
+            ai_m = q_res.ai_marks if getattr(q_res, "ai_marks", None) is not None else q_res.marks_awarded
+            ws_detail.append([
+                result.student_name_or_id or "Unknown",
+                getattr(result, "source_filename", None) or "",
+                str(q_res.question_number),
+                "Yes" if getattr(q_res, "attempted", True) else "No",
+                ai_m,
+                q_res.marks_awarded,
+                q_res.max_marks,
+                getattr(q_res, "reviewed_by", None) or "",
+                getattr(q_res, "review_note", None) or "",
+                "; ".join(q_res.review_reasons) if q_res.needs_review() else "",
+                getattr(result, "model_used", None) or "",
+                getattr(result, "prompt_version", None) or "",
+            ])
+    apply_header_style(ws_detail)
+    auto_width(ws_detail)
+
     # Save to bytes
     excel_io = io.BytesIO()
     wb.save(excel_io)
@@ -305,7 +331,12 @@ def generate_student_report_card_pdf(
         q_title = f"Question {q.question_number}  [{q.marks_awarded:.1f} / {q.max_marks:.1f} Marks]"
         page.insert_text(fitz.Point(35, y_cursor + 12), q_title, fontsize=11, fontname="helvetica-bold", color=q_color)
         
-        conf_label = f"Confidence: {int(q.confidence_score * 100)}%"
+        if getattr(q, "manually_reviewed", False):
+            conf_label = "Faculty reviewed"
+        elif q.needs_review():
+            conf_label = "Pending faculty review"
+        else:
+            conf_label = "" if getattr(q, "attempted", True) else "Not attempted"
         page.insert_text(fitz.Point(page_width - 150, y_cursor + 12), conf_label, fontsize=9, fontname="helv", color=(0.4, 0.4, 0.5))
         
         y_cursor += 22

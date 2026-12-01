@@ -86,19 +86,8 @@ def render_results_page():
                 text=f"Annotating: {student_name}...",
             )
 
-            # Find matching PDF bytes
-            matching_pdf = None
-            for filename, pdf_bytes in pdf_bytes_map.items():
-                clean_name = filename.replace(".pdf", "").replace("_", " ")
-                if clean_name == student_name or filename == f"{student_name}.pdf":
-                    matching_pdf = pdf_bytes
-                    break
-
-            # Fallback: use by index
-            if matching_pdf is None:
-                pdf_keys = list(pdf_bytes_map.keys())
-                if idx < len(pdf_keys):
-                    matching_pdf = pdf_bytes_map[pdf_keys[idx]]
+            from core.pdf_annotator import find_source_pdf
+            matching_pdf = find_source_pdf(result, pdf_bytes_map)
 
             if matching_pdf:
                 try:

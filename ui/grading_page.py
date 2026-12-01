@@ -1,11 +1,12 @@
 """
-Grading execution interface — connects to the actual Gemini grading engine.
+Grading execution interface — runs the v2 two-step grading pipeline (parallel, pinned model).
 """
 import streamlit as st
 import uuid
 from core.models import GradingSession
 from core.pdf_processor import render_pdf_pages
 from core.grading_engine import grade_student_exam
+from core.pdf_annotator import find_source_pdf
 
 
 def render_grading_page():
@@ -101,85 +102,146 @@ def render_grading_page():
 
     st.divider()
 
-    # Grade button
-    if st.button("🚀 Start Grading", type="primary", use_container_width=True):
-        # Update rubric total
-        rubric.total_marks = float(configured_total)
-        # Initialize a fresh grading session
-        current_sid = st.session_state.get("session_id") or str(uuid.uuid4())[:8]
-        st.session_state["session_id"] = current_sid
-        session = GradingSession(
-            session_id=current_sid,
-            exam_rubric=rubric,
+    # Rubric sanity checks
+    from core.scoring import rubric_warnings
+    from core.grading_engine import question_paper_is_truncated, QUESTION_PAPER_CHAR_LIMIT
+    for w in rubric_warnings(rubric):
+        st.warning(f"Rubric: {w}")
+    if question_paper_is_truncated(rubric):
+        st.warning(
+            f"The question paper text is longer than {QUESTION_PAPER_CHAR_LIMIT:,} characters; "
+            "only the first part will be sent to the AI. Make sure the rubric contains each question's text."
         )
 
-        progress_bar = st.progress(0, text="Preparing...")
-        status_container = st.container()
+    with st.expander("⚙️ Grading settings", expanded=False):
+        g1, g2, g3 = st.columns(3)
+        with g1:
+            grading_passes = st.radio(
+                "Grading passes",
+                options=[1, 2],
+                index=1,
+                format_func=lambda n: "1 (cheaper)" if n == 1 else "2 (flags disagreements — recommended)",
+                key="cfg_grading_passes",
+            )
+        with g2:
+            concurrency = st.slider(
+                "Students graded in parallel", 1, 8, 3, key="cfg_concurrency",
+                help="Higher is faster but may hit your API rate limit.",
+            )
+        with g3:
+            pages_per_request = st.slider(
+                "Pages per transcription request", 1, 8, 4, key="cfg_pages_per_request",
+                help="Answers that continue across requests are stitched together automatically.",
+            )
+        attach_images = st.checkbox(
+            "Also send page images to the grading step (helps with diagrams; costs more)",
+            value=True, key="cfg_attach_images",
+        )
+        st.caption(
+            f"Model is pinned to **{selected_model_name}** for every student in this run. "
+            "If it is unavailable, grading stops with an error instead of switching models."
+        )
 
+    # Grade button
+    if st.button("🚀 Start Grading", type="primary", use_container_width=True):
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from core.database import save_student_evaluation, save_entire_grading_session, save_or_update_session
+
+        rubric.total_marks = float(configured_total)
+        current_sid = st.session_state.get("session_id") or str(uuid.uuid4())[:8]
+        st.session_state["session_id"] = current_sid
+        session = GradingSession(session_id=current_sid, exam_rubric=rubric)
+        # Make sure the parent exam record exists before saving any student results
+        save_or_update_session(
+            current_sid,
+            exam_title=rubric.exam_title or "Examination",
+            subject=rubric.subject,
+            total_marks=float(configured_total),
+            instructions=rubric.instructions,
+            rubric=rubric,
+            question_paper_text=getattr(rubric, "question_paper_text", None),
+            status="grading",
+        )
+
+        # Student identity comes from the FILE NAME (e.g. roll number), never from the AI,
+        # so a misread name can't merge two students' results.
+        jobs = []
+        seen_labels = {}
+        for pdf in pdfs:
+            label = pdf.name.rsplit(".", 1)[0].replace("_", " ").strip()
+            if label in seen_labels:
+                seen_labels[label] += 1
+                label = f"{label} ({seen_labels[label]})"
+            else:
+                seen_labels[label] = 1
+            jobs.append({
+                "label": label,
+                "filename": pdf.name,
+                "bytes": pdf.getvalue(),
+                "rotation": st.session_state.get(f"rot_offset_{pdf.name}", 0),
+            })
+
+        def _grade_one(job):
+            pages = render_pdf_pages(
+                job["bytes"], dpi=180, enhance_handwriting=True, rotation_offset=job["rotation"],
+            )
+            result = grade_student_exam(
+                page_images=[p.image_bytes for p in pages],
+                rubric=rubric,
+                api_key=api_key,
+                model_name=selected_model_name,
+                workspace_id=ws_id,
+                exam_total_marks=configured_total,
+                provider=provider,
+                pages_per_request=pages_per_request,
+                attach_images_to_grading=attach_images,
+                grading_passes=grading_passes,
+            )
+            result.student_name_or_id = job["label"]
+            result.source_filename = job["filename"]
+            return result
+
+        progress_bar = st.progress(0, text=f"Grading {num_students} answer sheet(s)…")
+        log_box = st.container()
         errors = []
+        results_by_label = {}
+        done = 0
 
-        from core.database import save_student_evaluation, save_entire_grading_session
-
-        for i, pdf in enumerate(pdfs):
-            student_label = pdf.name.replace(".pdf", "").replace("_", " ")
-            progress_text = f"Grading {i + 1}/{num_students}: **{student_label}**"
-            progress_bar.progress((i) / num_students, text=progress_text)
-
-            with status_container:
-                status_msg = st.empty()
-                status_msg.info(f"🔄 Processing **{student_label}**...")
-
-            try:
-                # Step 1: Render PDF pages with handwriting enhancement & user rotation
-                pdf_bytes = pdf.getvalue()
-                rot_offset = st.session_state.get(f"rot_offset_{pdf.name}", 0)
-                pages = render_pdf_pages(
-                    pdf_bytes,
-                    dpi=180,
-                    enhance_handwriting=True,
-                    rotation_offset=rot_offset,
-                )
-                page_images = [p.image_bytes for p in pages]
-
-                # Step 2: Grade with AI (Claude / Gemini / Local Ollama with retry and fallback)
-                result = grade_student_exam(
-                    page_images=page_images,
-                    rubric=rubric,
-                    api_key=api_key,
-                    model_name=selected_model_name,
-                    workspace_id=ws_id,
-                    exam_total_marks=configured_total,
-                    provider=provider,
-                )
-
-                # Set student name from filename if AI didn't detect one
-                if not result.student_name_or_id:
-                    result.student_name_or_id = student_label
-
-                # Add to session & persist to database in real-time
-                session.add_result(result)
-                save_student_evaluation(current_sid, result)
-
-                with status_container:
-                    status_msg.success(
-                        f"✅ **{student_label}** — "
-                        f"{result.total_marks_awarded}/{result.total_max_marks} "
-                        f"({result.percentage}%)"
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            futures = {pool.submit(_grade_one, job): job for job in jobs}
+            for fut in as_completed(futures):
+                job = futures[fut]
+                done += 1
+                try:
+                    result = fut.result()
+                    results_by_label[job["label"]] = result
+                    try:
+                        save_student_evaluation(current_sid, result)
+                    except Exception as db_err:
+                        errors.append(f"{job['label']} was graded but could not be saved to the database: {db_err}")
+                    flag_note = " — ⚠️ needs review" if result.has_flags() else ""
+                    log_box.success(
+                        f"✅ **{job['label']}** — {result.total_marks_awarded:g}/{result.total_max_marks:g} "
+                        f"({result.percentage}%){flag_note}"
                     )
+                except Exception as e:
+                    error_msg = f"Error grading {job['label']}: {e}"
+                    errors.append(error_msg)
+                    log_box.error(f"❌ {error_msg}")
+                progress_bar.progress(done / num_students, text=f"Graded {done}/{num_students}")
 
-            except Exception as e:
-                error_msg = f"Error grading {student_label}: {str(e)}"
-                errors.append(error_msg)
-                with status_container:
-                    status_msg.error(f"❌ {error_msg}")
+        # Keep upload order in the session
+        for job in jobs:
+            if job["label"] in results_by_label:
+                session.add_result(results_by_label[job["label"]])
 
-        # Store session and results in state and database
-        save_entire_grading_session(session)
+        try:
+            save_entire_grading_session(session)
+        except Exception as db_err:
+            errors.append(f"Could not save the grading session to the database: {db_err}")
         st.session_state["grading_session"] = session
         st.session_state["grading_errors"] = errors
-        st.session_state["pdf_bytes_map"] = {
-            pdf.name: pdf.getvalue() for pdf in pdfs
-        }
+        st.session_state["pdf_bytes_map"] = {job["filename"]: job["bytes"] for job in jobs}
         st.rerun()
 
     # ── Render Completed Grading Results & Download Student Sheet Reports ──
@@ -240,13 +302,7 @@ def render_grading_page():
                 except Exception:
                     pass
                 # Add Graded Answer Sheet PDF
-                matching_pdf = None
-                for fn, b in pdf_bytes_map.items():
-                    if fn.replace(".pdf", "").replace("_", " ").lower() in s_name.lower():
-                        matching_pdf = b
-                        break
-                if matching_pdf is None and idx < len(pdf_bytes_map):
-                    matching_pdf = list(pdf_bytes_map.values())[idx]
+                matching_pdf = find_source_pdf(res, pdf_bytes_map)
                 if matching_pdf:
                     try:
                         ann_pdf = annotate_graded_pdf(matching_pdf, res)
@@ -301,13 +357,7 @@ def render_grading_page():
 
                 # 2. Graded Answer Sheet PDF
                 with btn_c2:
-                    matching_pdf = None
-                    for fn, b in pdf_bytes_map.items():
-                        if fn.replace(".pdf", "").replace("_", " ").lower() in s_name.lower():
-                            matching_pdf = b
-                            break
-                    if matching_pdf is None and idx < len(pdf_bytes_map):
-                        matching_pdf = list(pdf_bytes_map.values())[idx]
+                    matching_pdf = find_source_pdf(res, pdf_bytes_map)
 
                     if matching_pdf:
                         try:

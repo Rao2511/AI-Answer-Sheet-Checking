@@ -4,6 +4,33 @@ This application is built with Streamlit and Python. You can deploy it to the we
 
 ---
 
+## ⚠️ Read first: security, privacy & data persistence
+
+Answer sheets, names and marks are **students' personal data** (India's DPDP Act, 2023).
+
+1. **Always set `APP_PASSWORD`** (env var or Streamlit secret). Without it the app refuses to start,
+   unless `ALLOW_NO_PASSWORD=1` is set — use that only on your own laptop.
+   ```toml
+   # .streamlit/secrets.toml  (or the platform's "Secrets" settings)
+   APP_PASSWORD = "a-long-random-password"
+   ANTHROPIC_API_KEY = "sk-ant-..."
+   ```
+   For individual faculty accounts, put the app behind your university SSO, or use Streamlit's
+   built-in OIDC login (`st.login`) instead of the shared password.
+2. **Data persistence:** the app stores everything in SQLite at `data/grader.db`.
+   On **Streamlit Community Cloud, Render free tier and Hugging Face Spaces the disk is wiped on
+   every restart/redeploy**, so saved exams and review decisions are lost. For real use, either
+   - run it on a university server / VM (Docker option below) with `data/` on a persistent volume, or
+   - mount a persistent disk (Render paid disk, HF persistent storage) at `/app/data`.
+   Back up `data/grader.db` regularly.
+3. **Prefer a university-controlled host** over public free hosting, and get approval from the
+   university for sending scanned scripts to the AI provider (Anthropic / Google). Use roll numbers
+   (not names) as PDF file names — the file name is the student ID in the app.
+4. Free public URLs (`*.streamlit.app`, `*.hf.space`) are discoverable — the password is the only
+   protection, so keep it strong and rotate it each semester.
+
+---
+
 ## 🌟 Option 1: Streamlit Community Cloud (Recommended — 100% Free)
 
 Streamlit Community Cloud is the easiest, fastest, and completely free way to host Streamlit web applications with a public `https://...streamlit.app` link.
@@ -92,6 +119,8 @@ The project includes a ready-to-use production `Dockerfile`.
 docker build -t answer-sheet-grader .
 
 # Run the container (accessible at http://localhost:8501)
+# Keep the database on a persistent volume and set a password:
+#   docker run -p 8501:8501 -v $(pwd)/data:/app/data -e APP_PASSWORD=... -e ANTHROPIC_API_KEY=... answer-sheet-grader
 docker run -d -p 8501:8501 -e GEMINI_API_KEY="your-api-key" answer-sheet-grader
 ```
 

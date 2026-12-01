@@ -1,0 +1,305 @@
+"""
+Tests for the v2 grading pipeline. The AI is mocked, so these run offline:
+    python -m pytest -q
+"""
+import json
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from core import grading_engine  # noqa: E402
+from core.models import (  # noqa: E402
+    CriterionVerdict,
+    ExamRubric,
+    GradingCriterion,
+    GradingOutput,
+    QuestionAssessment,
+    QuestionRubric,
+    QuestionType,
+    SheetTranscription,
+    TranscribedSegment,
+)
+from core.scoring import (  # noqa: E402
+    apply_second_pass,
+    build_student_result,
+    merge_transcriptions,
+    normalize_question_number,
+    rubric_warnings,
+)
+
+
+# ─── Fixtures ────────────────────────────────────────────────────────────────
+
+def make_rubric():
+    return ExamRubric(
+        exam_title="Maths Test",
+        total_marks=0,
+        questions=[
+            QuestionRubric(
+                question_number="1", question_type=QuestionType.MATHEMATICAL, max_marks=5,
+                model_answer="x = 2",
+                criteria=[
+                    GradingCriterion(step_description="Correct equation set up", allocated_marks=2),
+                    GradingCriterion(step_description="Correct solving steps", allocated_marks=2),
+                    GradingCriterion(step_description="Correct final answer", allocated_marks=1),
+                ],
+            ),
+            QuestionRubric(
+                question_number="2a", question_type=QuestionType.MCQ, max_marks=1, model_answer="(c)",
+            ),
+            QuestionRubric(
+                question_number="3", question_type=QuestionType.SUBJECTIVE, max_marks=4,
+                model_answer="Definition of a group",
+            ),
+        ],
+    )
+
+
+def seg(id_, label, page, text, illegible=False):
+    return {
+        "id": id_, "label": label, "is_continuation": False, "page_number": page, "text": text,
+        "has_illegible_parts": illegible, "has_diagram": False, "diagram_description": None,
+        "box_2d": [100, 100, 300, 900],
+    }
+
+
+# ─── normalisation ───────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("raw,expected", [
+    ("Q1", "1"), ("Q.1", "1"), ("1.", "1"), ("Question 3", "3"), ("Ans 2(a)", "2a"),
+    ("2 (a)", "2a"), ("Q2-a", "2a"), ("3.ii", "3ii"), ("Q. No. 4", "4"), ("", ""), (None, ""),
+])
+def test_normalize_question_number(raw, expected):
+    assert normalize_question_number(raw) == expected
+
+
+# ─── merging across chunks ───────────────────────────────────────────────────
+
+def test_answer_split_across_chunks_is_stitched():
+    chunk1 = SheetTranscription(student_name_or_id="Roll 7", segments=[
+        TranscribedSegment(question_label="Q1", page_number=4, text="2x + 1 = 5"),
+    ])
+    chunk2 = SheetTranscription(segments=[
+        TranscribedSegment(question_label=None, page_number=1, text="2x = 4, x = 2"),
+        TranscribedSegment(question_label="Q2(a)", page_number=1, text="(c)"),
+    ])
+    segments, name = merge_transcriptions([(0, chunk1), (4, chunk2)])
+    assert name == "Roll 7"
+    assert [s["id"] for s in segments] == ["S1", "S2", "S3"]
+    assert segments[1]["label"] == "Q1" and segments[1]["is_continuation"]
+    assert segments[1]["page_number"] == 5  # absolute page number
+
+
+# ─── scoring ─────────────────────────────────────────────────────────────────
+
+def test_marks_computed_from_rubric_and_capped():
+    rubric = make_rubric()
+    segments = [seg("S1", "Q1", 1, "2x+1=5 ... x=2"), seg("S2", "2(a)", 2, "(c)")]
+    out = GradingOutput(assessments=[
+        QuestionAssessment(
+            question_number="Q1", attempted=True, segment_ids=["S1"],
+            criterion_verdicts=[
+                CriterionVerdict(criterion_index=0, verdict="met"),
+                CriterionVerdict(criterion_index=1, verdict="partially_met", partial_marks=1),
+                CriterionVerdict(criterion_index=2, verdict="met"),
+                CriterionVerdict(criterion_index=7, verdict="met"),  # bogus index → ignored
+            ],
+        ),
+        QuestionAssessment(
+            question_number="2a", attempted=True, segment_ids=["S2"],
+            criterion_verdicts=[CriterionVerdict(criterion_index=0, verdict="met")],
+        ),
+        # Q3 missing from AI output
+    ])
+    res = build_student_result(rubric, out, segments)
+    by_q = {g.question_number: g for g in res.results}
+
+    assert by_q["1"].marks_awarded == 4.0           # 2 + 1 + 1
+    assert by_q["1"].page_number == 1
+    assert by_q["2a"].marks_awarded == 1.0
+    assert by_q["3"].marks_awarded == 0.0           # missing → 0, and flagged
+    assert by_q["3"].needs_review()
+    assert res.total_marks_awarded == 5.0
+    assert res.total_max_marks == 10.0              # sum of rubric, not AI's numbers
+    assert len(res.results) == 3                    # every rubric question present
+
+
+def test_partial_marks_out_of_range_are_halved():
+    rubric = make_rubric()
+    out = GradingOutput(assessments=[QuestionAssessment(
+        question_number="1", attempted=True, segment_ids=["S1"],
+        criterion_verdicts=[CriterionVerdict(criterion_index=0, verdict="partially_met", partial_marks=99)],
+    )])
+    res = build_student_result(rubric, out, [seg("S1", "1", 1, "work")])
+    assert res.results[0].criterion_results[0].marks_awarded == 1.0
+
+
+def test_mcq_is_checked_deterministically():
+    rubric = make_rubric()
+    out = GradingOutput(assessments=[QuestionAssessment(
+        question_number="2a", attempted=True, segment_ids=["S1"],
+        criterion_verdicts=[CriterionVerdict(criterion_index=0, verdict="met")],  # AI says correct…
+    )])
+    res = build_student_result(rubric, out, [seg("S1", "2a", 1, "(b)")])  # …but student wrote (b)
+    q = [g for g in res.results if g.question_number == "2a"][0]
+    assert q.marks_awarded == 0.0
+
+
+def test_mcq_two_options_marked_is_flagged():
+    rubric = make_rubric()
+    out = GradingOutput(assessments=[QuestionAssessment(
+        question_number="2a", attempted=True, segment_ids=["S1"],
+        criterion_verdicts=[CriterionVerdict(criterion_index=0, verdict="met")],
+    )])
+    res = build_student_result(rubric, out, [seg("S1", "2a", 1, "(b) (c)")])
+    q = [g for g in res.results if g.question_number == "2a"][0]
+    assert q.needs_review()
+
+
+def test_illegible_and_orphan_segments_are_flagged():
+    rubric = make_rubric()
+    out = GradingOutput(assessments=[QuestionAssessment(
+        question_number="3", attempted=True, segment_ids=["S1"],
+        criterion_verdicts=[CriterionVerdict(criterion_index=0, verdict="met")],
+    )])
+    segments = [seg("S1", "3", 1, "A group is a set with [illegible]", illegible=True),
+                seg("S2", "7", 3, "some stray answer")]
+    res = build_student_result(rubric, out, segments)
+    q3 = [g for g in res.results if g.question_number == "3"][0]
+    assert q3.needs_review()
+    assert any("not linked" in w for w in res.warnings)
+
+
+def test_choice_exam_total_is_capped():
+    rubric = make_rubric()
+    out = GradingOutput(assessments=[
+        QuestionAssessment(question_number="1", attempted=True, segment_ids=["S1"],
+                           criterion_verdicts=[CriterionVerdict(criterion_index=i, verdict="met") for i in range(3)]),
+        QuestionAssessment(question_number="3", attempted=True, segment_ids=["S1"],
+                           criterion_verdicts=[CriterionVerdict(criterion_index=0, verdict="met")]),
+    ])
+    res = build_student_result(rubric, out, [seg("S1", "1", 1, "x")], exam_total_marks=6)
+    assert res.total_marks_awarded == 6
+    assert res.warnings
+
+
+def test_second_pass_disagreement_flags():
+    rubric = make_rubric()
+    segs = [seg("S1", "1", 1, "work")]
+    full = GradingOutput(assessments=[QuestionAssessment(
+        question_number="1", attempted=True, segment_ids=["S1"],
+        criterion_verdicts=[CriterionVerdict(criterion_index=i, verdict="met") for i in range(3)])])
+    low = GradingOutput(assessments=[QuestionAssessment(
+        question_number="1", attempted=True, segment_ids=["S1"],
+        criterion_verdicts=[CriterionVerdict(criterion_index=0, verdict="met")])])
+    r1 = build_student_result(rubric, full, segs)
+    r2 = build_student_result(rubric, low, segs)
+    merged = apply_second_pass(r1, r2)
+    q1 = [g for g in merged.results if g.question_number == "1"][0]
+    assert q1.needs_review()
+    assert q1.marks_awarded == 5.0
+
+
+def test_rubric_warnings():
+    rubric = make_rubric()
+    rubric.questions[0].criteria[0].allocated_marks = 3  # criteria now sum to 6 ≠ 5
+    assert any("criteria add up" in w for w in rubric_warnings(rubric))
+
+
+# ─── End-to-end with mocked AI ───────────────────────────────────────────────
+
+def test_grade_student_exam_end_to_end(monkeypatch):
+    calls = []
+
+    def fake_ai(prompt, response_schema, images=None, system_prompt=None, **kw):
+        calls.append({"schema": response_schema.__name__, "n_images": len(images or []),
+                      "system": system_prompt, "prompt": prompt})
+        if response_schema is SheetTranscription:
+            # Rubric must NOT be visible during transcription
+            assert "x = 2" not in prompt and system_prompt is None
+            first = len([c for c in calls if c["schema"] == "SheetTranscription"]) == 1
+            if first:
+                return SheetTranscription(segments=[
+                    TranscribedSegment(question_label="Q1", page_number=2, text="2x+1=5"),
+                ]).model_dump_json()
+            return SheetTranscription(segments=[
+                TranscribedSegment(question_label=None, page_number=1, text="x=2"),
+                TranscribedSegment(question_label="2a", page_number=1, text="(c)"),
+            ]).model_dump_json()
+        assert "OFFICIAL RUBRIC" in system_prompt
+        return GradingOutput(assessments=[
+            QuestionAssessment(question_number="1", attempted=True, segment_ids=["S1", "S2"],
+                               criterion_verdicts=[CriterionVerdict(criterion_index=i, verdict="met") for i in range(3)]),
+            QuestionAssessment(question_number="2a", attempted=True, segment_ids=["S3"],
+                               criterion_verdicts=[CriterionVerdict(criterion_index=0, verdict="met")]),
+            QuestionAssessment(question_number="3", attempted=False),
+        ]).model_dump_json()
+
+    monkeypatch.setattr(grading_engine, "generate_content_with_fallback", fake_ai)
+    pages = [b"\xff\xd8fake"] * 3
+    res = grading_engine.grade_student_exam(
+        pages, make_rubric(), api_key="sk-ant-test", model_name="claude-sonnet-5-5",
+        provider="Anthropic Claude", pages_per_request=2, grading_passes=2,
+    )
+    by_q = {g.question_number: g for g in res.results}
+    assert by_q["1"].transcription == "2x+1=5\nx=2"      # stitched across chunks
+    assert by_q["1"].marks_awarded == 5
+    assert by_q["3"].attempted is False and by_q["3"].marks_awarded == 0
+    assert res.total_marks_awarded == 6
+    assert res.model_used == "claude-sonnet-5-5"
+    assert res.prompt_version == grading_engine.PROMPT_VERSION
+    schemas = [c["schema"] for c in calls]
+    assert schemas == ["SheetTranscription", "SheetTranscription", "GradingOutput", "GradingOutput"]
+
+
+# ─── Database audit trail ────────────────────────────────────────────────────
+
+def test_override_preserves_ai_marks_and_logs(tmp_path, monkeypatch):
+    from core import database
+    monkeypatch.setattr(database, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "t.db"))
+    monkeypatch.setattr(database, "_DB_INITIALIZED", False)
+
+    rubric = make_rubric()
+    out = GradingOutput(assessments=[QuestionAssessment(
+        question_number="3", attempted=True, segment_ids=["S1"],
+        criterion_verdicts=[CriterionVerdict(criterion_index=0, verdict="partially_met", partial_marks=1)],
+        needs_human_review=True, review_note="unclear",
+    )])
+    res = build_student_result(rubric, out, [seg("S1", "3", 1, "answer")])
+    res.student_name_or_id = "Roll 1"
+    database.save_or_update_session("s1", exam_title="T", rubric=rubric)
+    database.save_student_evaluation("s1", res)
+    database.update_question_override("s1", "Roll 1", "3", 3.0, reviewed_by="Dr. Rao", note="ok")
+
+    loaded = database.load_full_session("s1")["grading_session"]
+    q3 = [g for g in loaded.student_results[0].results if g.question_number == "3"][0]
+    assert q3.marks_awarded == 3.0 and q3.ai_marks == 1.0
+    assert q3.manually_reviewed and q3.reviewed_by == "Dr. Rao"
+    assert not q3.needs_review()
+    log = database.get_review_log("s1")
+    assert log[0]["old_marks"] == 1.0 and log[0]["new_marks"] == 3.0
+
+
+# ─── Evaluation ──────────────────────────────────────────────────────────────
+
+def test_accuracy_comparison():
+    from core.evaluation import ai_marks_dataframe, compare, load_teacher_csv
+    from core.models import GradingSession
+
+    rubric = make_rubric()
+    out = GradingOutput(assessments=[QuestionAssessment(
+        question_number="1", attempted=True, segment_ids=["S1"],
+        criterion_verdicts=[CriterionVerdict(criterion_index=i, verdict="met") for i in range(3)])])
+    res = build_student_result(rubric, out, [seg("S1", "1", 1, "x")])
+    res.student_name_or_id = "Roll 1"
+    session = GradingSession(session_id="x", exam_rubric=rubric)
+    session.add_result(res)
+    csv = b"student_id,question_number,teacher_marks\nRoll_1,Q1,4\nRoll 1,2(a),0\nRoll 1,3,0\nRoll 9,1,3\n"
+    report = compare(ai_marks_dataframe(session), load_teacher_csv(csv))
+    assert report["n"] == 3
+    assert report["unmatched_teacher_rows"] == 1
+    assert report["overall"]["mean_abs_error"] == pytest.approx(1 / 3, abs=1e-3)

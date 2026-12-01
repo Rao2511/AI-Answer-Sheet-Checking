@@ -66,6 +66,10 @@ def render_upload_page():
                         st.session_state["question_paper_text"] = loaded["question_paper_text"]
                         if loaded["grading_session"]:
                             st.session_state["grading_session"] = loaded["grading_session"]
+                        # Re-enable annotated PDF downloads for reloaded exams
+                        st.session_state["pdf_bytes_map"] = {
+                            f.name: f.getvalue() for f in loaded["answer_sheets"]
+                        }
                         st.success(f"✅ Loaded exam: **{loaded['exam_title']}** with {len(loaded['answer_sheets'])} answer sheet(s)!")
                         st.rerun()
 

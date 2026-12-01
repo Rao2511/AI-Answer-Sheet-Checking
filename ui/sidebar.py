@@ -12,6 +12,7 @@ NAV_ITEMS = [
     ("📑", "Student Reports", "student_reports"),
     ("📊", "Class Analytics", "dashboard"),
     ("📥", "Export & Downloads", "downloads"),
+    ("🎯", "Accuracy Check", "accuracy"),
 ]
 
 

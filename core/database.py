@@ -38,8 +38,15 @@ def get_connection() -> sqlite3.Connection:
     return conn
 
 
+_DB_INITIALIZED = False
+
+
 def init_db():
-    """Initializes the database schema and indexes."""
+    """Initializes the database schema, indexes and migrations (once per process)."""
+    global _DB_INITIALIZED
+    if _DB_INITIALIZED and os.path.exists(DB_PATH):
+        return
+    _DB_INITIALIZED = True
     with get_connection() as conn:
         cursor = conn.cursor()
 
@@ -99,10 +106,42 @@ def init_db():
             """
         )
 
+        # 4. Audit trail of every manual review / override
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS review_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                student_name_or_id TEXT NOT NULL,
+                question_number TEXT NOT NULL,
+                ai_marks REAL,
+                old_marks REAL,
+                new_marks REAL NOT NULL,
+                reviewed_by TEXT NOT NULL,
+                note TEXT,
+                action TEXT NOT NULL DEFAULT 'override',
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+
+        # Lightweight migrations for databases created by older versions
+        existing_cols = {r[1] for r in cursor.execute("PRAGMA table_info(student_evaluations)").fetchall()}
+        for col, ddl in [
+            ("model_used", "TEXT"),
+            ("prompt_version", "TEXT"),
+            ("source_filename", "TEXT"),
+            ("detected_student_name", "TEXT"),
+            ("warnings_json", "TEXT"),
+        ]:
+            if col not in existing_cols:
+                cursor.execute(f"ALTER TABLE student_evaluations ADD COLUMN {col} {ddl};")
+
         # Indexes for fast search & retrieval
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_session ON uploaded_files(session_id);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_evals_session ON student_evaluations(session_id);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_sessions_created ON exam_sessions(created_at DESC);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_review_log_session ON review_log(session_id);")
         conn.commit()
 
 
@@ -288,14 +327,20 @@ def save_student_evaluation(session_id: str, result: StudentGradingResult):
             """
             INSERT INTO student_evaluations (
                 session_id, student_name_or_id, total_marks_awarded, total_max_marks,
-                percentage, needs_review, results_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                percentage, needs_review, results_json, model_used, prompt_version,
+                source_filename, detected_student_name, warnings_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(session_id, student_name_or_id) DO UPDATE SET
                 total_marks_awarded = excluded.total_marks_awarded,
                 total_max_marks = excluded.total_max_marks,
                 percentage = excluded.percentage,
                 needs_review = excluded.needs_review,
                 results_json = excluded.results_json,
+                model_used = excluded.model_used,
+                prompt_version = excluded.prompt_version,
+                source_filename = excluded.source_filename,
+                detected_student_name = excluded.detected_student_name,
+                warnings_json = excluded.warnings_json,
                 updated_at = excluded.updated_at;
             """,
             (
@@ -303,9 +348,14 @@ def save_student_evaluation(session_id: str, result: StudentGradingResult):
                 student_name,
                 result.total_marks_awarded,
                 result.total_max_marks,
-                result.percentage or result.compute_percentage(),
+                result.percentage if result.percentage is not None else result.compute_percentage(),
                 needs_review,
                 results_json,
+                result.model_used,
+                result.prompt_version,
+                result.source_filename,
+                result.detected_student_name,
+                json.dumps(result.warnings or []),
                 now,
                 now,
             ),
@@ -345,12 +395,17 @@ def update_question_override(
     student_name_or_id: str,
     question_number: str,
     new_marks: float,
+    reviewed_by: str = "unknown",
+    note: Optional[str] = None,
+    action: str = "override",
     confidence: float = 1.0,
 ):
     """
-    Updates a specific question score after manual review.
+    Records a manual review of one question. The original AI marks are preserved in
+    `ai_marks`, and every change is written to the review_log audit table.
     """
     init_db()
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
@@ -361,19 +416,34 @@ def update_question_override(
         if not row:
             return
 
-        questions_list = json.loads(row["results_json"])
+        questions = [GradedQuestion.model_validate(q) for q in json.loads(row["results_json"])]
         total_max = row["total_max_marks"]
 
-        for q in questions_list:
-            if str(q.get("question_number")) == str(question_number):
-                q["marks_awarded"] = new_marks
-                q["confidence_score"] = confidence
+        for q in questions:
+            if str(q.question_number) == str(question_number):
+                if q.ai_marks is None:
+                    q.ai_marks = q.marks_awarded
+                cursor.execute(
+                    """
+                    INSERT INTO review_log (session_id, student_name_or_id, question_number, ai_marks,
+                                            old_marks, new_marks, reviewed_by, note, action, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (session_id, student_name_or_id, str(question_number), q.ai_marks,
+                     q.marks_awarded, float(new_marks), reviewed_by, note, action, now),
+                )
+                q.marks_awarded = float(new_marks)
+                q.is_correct = abs(q.marks_awarded - q.max_marks) < 0.01 and q.max_marks > 0
+                q.manually_reviewed = True
+                q.reviewed_by = reviewed_by
+                q.reviewed_at = now
+                q.review_note = note
+                q.confidence_score = confidence
 
-        total_awarded = sum(float(q.get("marks_awarded", 0)) for q in questions_list)
+        total_awarded = round(sum(q.marks_awarded for q in questions), 2)
         pct = round((total_awarded / total_max * 100), 1) if total_max > 0 else 0.0
-        flags = any(float(q.get("confidence_score", 1.0)) < 0.85 for q in questions_list)
+        flags = any(q.needs_review() for q in questions)
 
-        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         cursor.execute(
             """
             UPDATE student_evaluations SET
@@ -385,7 +455,7 @@ def update_question_override(
             WHERE session_id = ? AND student_name_or_id = ?;
             """,
             (
-                json.dumps(questions_list),
+                json.dumps([q.model_dump() for q in questions]),
                 total_awarded,
                 pct,
                 1 if flags else 0,
@@ -395,6 +465,16 @@ def update_question_override(
             ),
         )
         conn.commit()
+
+
+def get_review_log(session_id: str) -> List[Dict[str, Any]]:
+    """Returns the audit trail of manual reviews for a session (newest first)."""
+    init_db()
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM review_log WHERE session_id = ? ORDER BY id DESC", (session_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
 
 
 # ─── Load & List Sessions ───────────────────────────────────────────────────
@@ -494,16 +574,30 @@ def load_full_session(session_id: str) -> Optional[Dict[str, Any]]:
             try:
                 raw_qs = json.loads(row["results_json"])
                 questions = [GradedQuestion.model_validate(q) for q in raw_qs]
+                keys = row.keys()
+                warnings = []
+                if "warnings_json" in keys and row["warnings_json"]:
+                    try:
+                        warnings = json.loads(row["warnings_json"])
+                    except Exception:
+                        warnings = []
                 res = StudentGradingResult(
                     student_name_or_id=row["student_name_or_id"],
                     total_marks_awarded=row["total_marks_awarded"],
                     total_max_marks=row["total_max_marks"],
                     percentage=row["percentage"],
                     results=questions,
+                    model_used=row["model_used"] if "model_used" in keys else None,
+                    prompt_version=row["prompt_version"] if "prompt_version" in keys else None,
+                    source_filename=row["source_filename"] if "source_filename" in keys else None,
+                    detected_student_name=row["detected_student_name"] if "detected_student_name" in keys else None,
+                    warnings=warnings,
                 )
                 student_results.append(res)
-            except Exception:
-                pass
+            except Exception as e:
+                # Never drop a student silently: surface it in the logs.
+                import sys
+                sys.stderr.write(f"[DATABASE] Could not load result for '{row['student_name_or_id']}': {e}\n")
 
         # Construct GradingSession
         grading_session = GradingSession(
@@ -543,6 +637,7 @@ def delete_session(session_id: str) -> bool:
         cursor = conn.cursor()
         cursor.execute("DELETE FROM uploaded_files WHERE session_id = ?", (session_id,))
         cursor.execute("DELETE FROM student_evaluations WHERE session_id = ?", (session_id,))
+        cursor.execute("DELETE FROM review_log WHERE session_id = ?", (session_id,))
         cursor.execute("DELETE FROM exam_sessions WHERE session_id = ?", (session_id,))
         conn.commit()
         return True

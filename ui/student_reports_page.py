@@ -65,13 +65,8 @@ def render_student_reports_page():
 
     # ── 2. Download Options ───────────────────────────────────────────
     pdf_bytes_map = st.session_state.get("pdf_bytes_map", {})
-    matching_pdf = None
-    for fn, b in pdf_bytes_map.items():
-        if fn.replace(".pdf", "").replace("_", " ").lower() in student_name.lower():
-            matching_pdf = b
-            break
-    if matching_pdf is None and selected_idx < len(pdf_bytes_map):
-        matching_pdf = list(pdf_bytes_map.values())[selected_idx]
+    from core.pdf_annotator import find_source_pdf
+    matching_pdf = find_source_pdf(student, pdf_bytes_map)
 
     with col_dl1:
         try:
@@ -117,13 +112,8 @@ def render_student_reports_page():
                 zf.writestr(f"{s_clean}_Report_Card.pdf", rc_bytes)
             except Exception:
                 pass
-            m_bytes = None
-            for fn, b in pdf_bytes_map.items():
-                if fn.replace(".pdf", "").replace("_", " ").lower() in s_clean.lower():
-                    m_bytes = b
-                    break
-            if m_bytes is None and idx_z < len(pdf_bytes_map):
-                m_bytes = list(pdf_bytes_map.values())[idx_z]
+            from core.pdf_annotator import find_source_pdf
+            m_bytes = find_source_pdf(s_z, pdf_bytes_map)
             if m_bytes:
                 try:
                     ann_b = annotate_graded_pdf(m_bytes, s_z)
@@ -160,7 +150,7 @@ def render_student_reports_page():
 
     flagged_qs = student.get_flagged_questions()
     if flagged_qs:
-        st.warning(f"⚠️ **{len(flagged_qs)}** question(s) flagged for low confidence / unclear handwriting.")
+        st.warning(f"⚠️ **{len(flagged_qs)}** question(s) flagged for faculty review (see the Review page).")
 
     st.divider()
 
@@ -196,7 +186,30 @@ def render_student_reports_page():
             qm1, qm2, qm3 = st.columns(3)
             qm1.metric("Score Awarded", f"{q.marks_awarded:.1f} / {q.max_marks:.1f}")
             qm2.metric("Evaluation Status", badge_icon)
-            qm3.metric("AI Confidence", f"{int(q.confidence_score * 100)}%")
+            qm3.metric(
+                "Review status",
+                "Reviewed" if getattr(q, "manually_reviewed", False) else ("Needs review" if q.needs_review() else "Auto-graded"),
+            )
+
+            if getattr(q, "criterion_results", None):
+                st.markdown("**📏 Rubric criteria:**")
+                st.dataframe(
+                    [
+                        {
+                            "#": c.criterion_index + 1,
+                            "Criterion": c.step_description,
+                            "Verdict": c.verdict.replace("_", " "),
+                            "Marks": f"{c.marks_awarded:g}/{c.allocated_marks:g}",
+                            "Evidence": c.evidence,
+                        }
+                        for c in q.criterion_results
+                    ],
+                    hide_index=True,
+                    use_container_width=True,
+                )
+            if getattr(q, "ai_marks", None) is not None and getattr(q, "manually_reviewed", False) \
+                    and abs(q.ai_marks - q.marks_awarded) > 1e-9:
+                st.caption(f"AI marks {q.ai_marks:g} → changed to {q.marks_awarded:g} by {q.reviewed_by or 'reviewer'}.")
 
             st.markdown("---")
 

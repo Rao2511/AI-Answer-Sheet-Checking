@@ -4,6 +4,12 @@ Main Streamlit application entry point.
 import streamlit as st
 import os
 
+try:  # Load .env for local development (python-dotenv is in requirements.txt)
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
+
 from ui.sidebar import render_sidebar
 from ui.upload_page import render_upload_page
 from ui.rubric_editor import render_rubric_editor
@@ -12,7 +18,9 @@ from ui.review_page import render_review_page
 from ui.results_page import render_results_page
 from ui.dashboard_page import render_dashboard_page
 from ui.student_reports_page import render_student_reports_page
+from ui.accuracy_page import render_accuracy_page
 
+import hmac
 import uuid
 from core.database import init_db
 from core.theme_manager import generate_theme_css
@@ -80,6 +88,45 @@ def init_session_state():
     if 'grading_session' not in st.session_state:
         st.session_state['grading_session'] = None
 
+def _get_setting(name: str) -> str:
+    val = os.getenv(name, "")
+    if not val:
+        try:
+            val = st.secrets.get(name, "")
+        except Exception:
+            val = ""
+    return val or ""
+
+
+def require_login() -> bool:
+    """
+    Simple password gate. Set APP_PASSWORD (env var or .streamlit/secrets.toml).
+    Student answer sheets and marks are personal data — never deploy publicly without it.
+    Set ALLOW_NO_PASSWORD=1 only for local development.
+    """
+    expected = _get_setting("APP_PASSWORD")
+    if not expected:
+        if _get_setting("ALLOW_NO_PASSWORD") == "1":
+            st.sidebar.warning("🔓 Running without a password (ALLOW_NO_PASSWORD=1). Local use only.")
+            return True
+        st.error(
+            "🔒 APP_PASSWORD is not configured. Set it as an environment variable or in "
+            "`.streamlit/secrets.toml` before using the grader (or set ALLOW_NO_PASSWORD=1 for local development)."
+        )
+        return False
+    if st.session_state.get("authenticated"):
+        return True
+    st.title("🔒 Faculty Login")
+    pwd = st.text_input("Password", type="password")
+    if st.button("Log in", type="primary"):
+        if hmac.compare_digest(pwd.encode(), expected.encode()):
+            st.session_state["authenticated"] = True
+            st.rerun()
+        else:
+            st.error("Incorrect password.")
+    return False
+
+
 def main():
     init_db()
     st.set_page_config(
@@ -90,6 +137,8 @@ def main():
     )
     
     load_css()
+    if not require_login():
+        return
     init_session_state()
     render_sidebar()
     
@@ -109,6 +158,8 @@ def main():
         render_student_reports_page()
     elif page == 'downloads':
         render_results_page()
+    elif page == 'accuracy':
+        render_accuracy_page()
     else:
         render_upload_page()
 

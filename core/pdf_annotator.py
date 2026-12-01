@@ -25,6 +25,9 @@ def annotate_graded_pdf(input_pdf_bytes: bytes, grading_result: StudentGradingRe
     # Group results by page
     results_by_page = {}
     for result in grading_result.results:
+        # Skip unattempted questions / answers with no located region
+        if not getattr(result, "attempted", True) or not any(result.box_2d or []):
+            continue
         page_idx = result.page_number - 1  # 0-indexed
         if page_idx not in results_by_page:
             results_by_page[page_idx] = []
@@ -118,16 +121,17 @@ def _annotate_answer(page: fitz.Page, width: float, height: float, result: Grade
         badge_text,
         fontsize=10,
         color=(1.0, 1.0, 1.0),
-        fontname="helv-bo"
+        fontname="hebo"
     )
     
     # Warning indicator for low confidence
-    if result.confidence_score < 0.85:
+    if result.needs_review():
         warn_point = fitz.Point(x1 + 5, y0 + 10)
         page.insert_text(
             warn_point,
-            "⚠️",
-            fontsize=14,
+            "REVIEW",
+            fontsize=9,
+            fontname="hebo",
             color=(0.9, 0.8, 0.0) # Yellow-ish
         )
         
@@ -135,3 +139,19 @@ def _annotate_answer(page: fitz.Page, width: float, height: float, result: Grade
     annot = page.add_text_annot(fitz.Point(x1 - 15, y0 + 5), result.step_by_step_feedback)
     annot.set_colors(stroke=color)
     annot.update()
+
+
+def find_source_pdf(result, pdf_bytes_map):
+    """
+    Finds the original uploaded PDF for a graded result.
+    Uses the stored filename first; falls back to an EXACT label match.
+    (Substring/index matching could attach Roll 1's sheet to Roll 12.)
+    """
+    fn = getattr(result, "source_filename", None)
+    if fn and fn in pdf_bytes_map:
+        return pdf_bytes_map[fn]
+    name = (getattr(result, "student_name_or_id", None) or "").strip().lower()
+    for f, b in pdf_bytes_map.items():
+        if f.rsplit(".", 1)[0].replace("_", " ").strip().lower() == name:
+            return b
+    return None
