@@ -2,11 +2,15 @@ import streamlit as st
 import uuid
 from core.rubric_parser import parse_rubric_document
 from core.database import (
-    save_or_update_session,
-    save_uploaded_batch,
+    StoredFile,
+    delete_file,
+    delete_session,
+    delete_student_evaluation_by_file,
     list_all_sessions,
     load_full_session,
-    delete_session,
+    save_file,
+    save_or_update_session,
+    save_uploaded_batch,
 )
 
 
@@ -108,28 +112,95 @@ def render_upload_page():
             """,
             unsafe_allow_html=True,
         )
-        uploaded_pdfs = st.file_uploader(
+        uploader_ver = st.session_state.get("pdf_uploader_ver", 0)
+        new_uploads = st.file_uploader(
             "Drag and drop student PDFs here",
             type=["pdf"],
             accept_multiple_files=True,
-            key="pdf_uploader",
+            key=f"pdf_uploader_{uploader_ver}",
         )
-        if uploaded_pdfs:
-            st.session_state["uploaded_pdfs"] = uploaded_pdfs
-            # Auto-persist answer sheets to database
-            save_uploaded_batch(current_sid, answer_sheets=uploaded_pdfs)
-            st.success(f"✅ Loaded & Saved **{len(uploaded_pdfs)}** answer sheet(s)")
+        if new_uploads:
+            existing_map = {p.name: p for p in st.session_state.get("uploaded_pdfs", [])}
+            pdf_bytes_map = dict(st.session_state.get("pdf_bytes_map") or {})
+            for up in new_uploads:
+                raw_b = up.getvalue()
+                save_file(current_sid, "answer_sheet", up.name, raw_b)
+                existing_map[up.name] = StoredFile(up.name, raw_b)
+                pdf_bytes_map[up.name] = raw_b
+            st.session_state["uploaded_pdfs"] = list(existing_map.values())
+            st.session_state["pdf_bytes_map"] = pdf_bytes_map
+            st.session_state["pdf_uploader_ver"] = uploader_ver + 1
+            st.rerun()
 
-            with st.expander("📁 View uploaded files", expanded=False):
-                for pdf in uploaded_pdfs:
+        active_pdfs = st.session_state.get("uploaded_pdfs", [])
+        if active_pdfs:
+            st.success(f"✅ Loaded & Saved **{len(active_pdfs)}** answer sheet(s)")
+
+            with st.expander(f"📁 Manage Uploaded Sheets ({len(active_pdfs)}) — Delete or Re-upload", expanded=True):
+                for idx, pdf in enumerate(list(active_pdfs)):
                     size_kb = pdf.size / 1024
-                    st.markdown(
-                        f"<div style='padding:8px 14px; margin:5px 0; "
-                        f"background:rgba(235, 28, 36, 0.05); border-radius:10px; "
-                        f"border-left:3px solid #eb1c24; color:#0f172a;'>"
-                        f"📄 <strong>{pdf.name}</strong> — {size_kb:.1f} KB</div>",
-                        unsafe_allow_html=True,
+                    r_col1, r_col2 = st.columns([3, 1])
+                    with r_col1:
+                        st.markdown(
+                            f"<div style='padding:8px 12px; margin:4px 0; "
+                            f"background:rgba(235, 28, 36, 0.05); border-radius:10px; "
+                            f"border-left:3px solid #eb1c24; color:#0f172a; font-size:0.86rem;'>"
+                            f"📄 <strong>{pdf.name}</strong> — {size_kb:.1f} KB</div>",
+                            unsafe_allow_html=True,
+                        )
+                    with r_col2:
+                        if st.button("🗑️ Delete", key=f"del_pdf_{idx}_{pdf.name}", use_container_width=True):
+                            delete_file(current_sid, "answer_sheet", pdf.name)
+                            delete_student_evaluation_by_file(current_sid, pdf.name)
+                            st.session_state["uploaded_pdfs"] = [
+                                p for p in st.session_state.get("uploaded_pdfs", []) if p.name != pdf.name
+                            ]
+                            if "pdf_bytes_map" in st.session_state:
+                                st.session_state["pdf_bytes_map"].pop(pdf.name, None)
+                            gs = st.session_state.get("grading_session")
+                            if gs and getattr(gs, "student_results", None):
+                                label = pdf.name.rsplit(".", 1)[0].replace("_", " ").strip()
+                                gs.student_results = [
+                                    r for r in gs.student_results
+                                    if getattr(r, "source_filename", None) != pdf.name and r.student_name_or_id != label
+                                ]
+                                gs.total_students = len(gs.student_results)
+                                gs.students_needing_review = sum(1 for r in gs.student_results if r.has_flags())
+                            st.rerun()
+
+                    reup_ver = st.session_state.get(f"reup_ver_{pdf.name}", 0)
+                    replacement = st.file_uploader(
+                        f"🔄 Re-upload / Replace {pdf.name}",
+                        type=["pdf"],
+                        accept_multiple_files=False,
+                        key=f"reup_{idx}_{pdf.name}_{reup_ver}",
+                        label_visibility="collapsed",
+                        help=f"Upload a replacement PDF for {pdf.name}",
                     )
+                    if replacement is not None:
+                        rep_bytes = replacement.getvalue()
+                        save_file(current_sid, "answer_sheet", pdf.name, rep_bytes)
+                        delete_student_evaluation_by_file(current_sid, pdf.name)
+                        new_file = StoredFile(pdf.name, rep_bytes)
+                        st.session_state["uploaded_pdfs"] = [
+                            new_file if p.name == pdf.name else p
+                            for p in st.session_state.get("uploaded_pdfs", [])
+                        ]
+                        pdf_bytes_map = dict(st.session_state.get("pdf_bytes_map") or {})
+                        pdf_bytes_map[pdf.name] = rep_bytes
+                        st.session_state["pdf_bytes_map"] = pdf_bytes_map
+                        gs = st.session_state.get("grading_session")
+                        if gs and getattr(gs, "student_results", None):
+                            label = pdf.name.rsplit(".", 1)[0].replace("_", " ").strip()
+                            gs.student_results = [
+                                r for r in gs.student_results
+                                if getattr(r, "source_filename", None) != pdf.name and r.student_name_or_id != label
+                            ]
+                            gs.total_students = len(gs.student_results)
+                            gs.students_needing_review = sum(1 for r in gs.student_results if r.has_flags())
+                        st.session_state[f"reup_ver_{pdf.name}"] = reup_ver + 1
+                        st.success(f"🔄 Replaced **{pdf.name}**!")
+                        st.rerun()
 
             with st.expander("✍️ Inspect & Transcribe Handwriting (Preview)", expanded=False):
                 from core.pdf_processor import render_pdf_pages
@@ -137,10 +208,10 @@ def render_upload_page():
 
                 selected_preview_pdf = st.selectbox(
                     "Choose Answer Sheet to Inspect:",
-                    options=[p.name for p in uploaded_pdfs],
+                    options=[p.name for p in active_pdfs],
                     key="inspect_pdf_sel",
                 )
-                target_pdf = next(p for p in uploaded_pdfs if p.name == selected_preview_pdf)
+                target_pdf = next(p for p in active_pdfs if p.name == selected_preview_pdf)
 
                 rot_col, test_col = st.columns([1, 1])
                 with rot_col:

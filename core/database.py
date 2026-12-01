@@ -397,6 +397,37 @@ def save_file(session_id: str, file_type: str, filename: str, file_bytes: bytes)
         return row_id
 
 
+def delete_file(session_id: str, file_type: str, filename: str) -> bool:
+    """Deletes a specific uploaded file from a session."""
+    init_db()
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(
+            cursor,
+            "DELETE FROM uploaded_files WHERE session_id = ? AND file_type = ? AND filename = ?",
+            (session_id, file_type, filename),
+            pg=pg,
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def delete_student_evaluation_by_file(session_id: str, filename: str) -> bool:
+    """Deletes a student's evaluation linked to a specific answer sheet filename."""
+    init_db()
+    label = filename.rsplit(".", 1)[0].replace("_", " ").strip()
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(
+            cursor,
+            "DELETE FROM student_evaluations WHERE session_id = ? AND (source_filename = ? OR student_name_or_id = ?)",
+            (session_id, filename, label),
+            pg=pg,
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+
+
 def save_uploaded_batch(
     session_id: str,
     answer_sheets: Optional[List[Any]] = None,

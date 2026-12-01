@@ -466,3 +466,36 @@ def test_faculty_authentication(tmp_path, monkeypatch):
     assert auth.ensure_admin_from_env() is True
     assert auth.authenticate_user("superadmin", "AdminPass99")["role"] == "admin"
 
+
+def test_delete_and_replace_answer_sheet(tmp_path, monkeypatch):
+    from core import database
+
+    monkeypatch.setattr(database, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "sheets.db"))
+    monkeypatch.setattr(database, "_DB_INITIALIZED_KEY", None)
+
+    rubric = make_rubric()
+    database.save_or_update_session("s_del", exam_title="Exam", rubric=rubric)
+    database.save_file("s_del", "answer_sheet", "Roll_101.pdf", b"%PDF-old-101")
+    database.save_file("s_del", "answer_sheet", "Roll_102.pdf", b"%PDF-102")
+
+    out = GradingOutput(assessments=[QuestionAssessment(
+        question_number="1", attempted=True, segment_ids=["S1"],
+        criterion_verdicts=[CriterionVerdict(criterion_index=0, verdict="met")],
+    )])
+    res = build_student_result(rubric, out, [seg("S1", "1", 1, "ans")])
+    res.student_name_or_id = "Roll 101"
+    res.source_filename = "Roll_101.pdf"
+    database.save_student_evaluation("s_del", res)
+
+    # Re-upload / replace Roll_101.pdf
+    database.save_file("s_del", "answer_sheet", "Roll_101.pdf", b"%PDF-new-101")
+    database.delete_student_evaluation_by_file("s_del", "Roll_101.pdf")
+    files = {f.name: f.getvalue() for f in database.get_files_for_session("s_del", "answer_sheet")}
+    assert files["Roll_101.pdf"] == b"%PDF-new-101"
+    assert database.load_full_session("s_del")["grading_session"] is None
+
+    # Delete Roll_102.pdf only
+    assert database.delete_file("s_del", "answer_sheet", "Roll_102.pdf") is True
+    remaining = [f.name for f in database.get_files_for_session("s_del", "answer_sheet")]
+    assert remaining == ["Roll_101.pdf"]
