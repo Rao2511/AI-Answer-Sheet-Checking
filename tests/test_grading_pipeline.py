@@ -426,3 +426,31 @@ def test_batch_grader_two_stage_flow(tmp_path, monkeypatch):
     assert loaded.total_students == 1
     assert loaded.student_results[0].total_marks_awarded == 6.0
 
+
+def test_faculty_authentication(tmp_path, monkeypatch):
+    from core import auth, database
+
+    monkeypatch.setattr(database, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "auth.db"))
+    monkeypatch.setattr(database, "_DB_INITIALIZED_KEY", None)
+
+    assert auth.count_users() == 0
+    u = auth.create_user("DrRao", "secret123", "Dr. Rao", email="rao@upgrad.com", role="admin")
+    assert u["username"] == "drrao" and u["role"] == "admin"
+    assert auth.count_users() == 1
+
+    assert auth.authenticate_user("drrao", "wrongpass") is None
+    logged_in = auth.authenticate_user("DrRao", "secret123")
+    assert logged_in is not None and logged_in["full_name"] == "Dr. Rao"
+
+    auth.update_user_password("drrao", "newpass456")
+    assert auth.authenticate_user("drrao", "secret123") is None
+    assert auth.authenticate_user("drrao", "newpass456") is not None
+
+    auth.set_user_active("drrao", False)
+    assert auth.authenticate_user("drrao", "newpass456") is None
+    auth.set_user_active("drrao", True)
+    assert auth.authenticate_user("drrao", "newpass456") is not None
+
+    assert auth.delete_user("drrao") is True
+    assert auth.count_users() == 0

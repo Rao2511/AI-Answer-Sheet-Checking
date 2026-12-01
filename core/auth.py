@@ -1,0 +1,192 @@
+"""
+Built-in Faculty Authentication & Account Management (SQLite & PostgreSQL).
+
+Uses PBKDF2-HMAC-SHA256 with per-user random salt and constant-time comparison.
+"""
+import datetime
+import hashlib
+import hmac
+import secrets
+from typing import Any, Dict, List, Optional
+
+from core.database import _exec, get_connection, init_db
+
+_ITERATIONS = 200_000
+
+
+def hash_password(password: str) -> str:
+    """Hashes a plaintext password with a 16-byte random salt using PBKDF2-HMAC-SHA256."""
+    if not password or len(password) < 6:
+        raise ValueError("Password must be at least 6 characters long.")
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), _ITERATIONS)
+    return f"pbkdf2_sha256${_ITERATIONS}${salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    """Verifies a plaintext password against a stored PBKDF2 hash in constant time."""
+    if not password or not stored_hash:
+        return False
+    try:
+        algo, iters_s, salt_hex, hash_hex = stored_hash.split("$", 3)
+        if algo != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), int(iters_s)
+        )
+        return hmac.compare_digest(dk.hex(), hash_hex)
+    except Exception:
+        return False
+
+
+def count_users() -> int:
+    """Returns total number of registered user accounts."""
+    init_db()
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(cursor, "SELECT COUNT(*) AS cnt FROM users", (), pg=pg)
+        return int(cursor.fetchone()["cnt"])
+
+
+def create_user(
+    username: str,
+    password: str,
+    full_name: str,
+    email: str = "",
+    role: str = "faculty",
+) -> Dict[str, Any]:
+    """Creates a new faculty or admin account."""
+    init_db()
+    clean_user = (username or "").strip().lower()
+    clean_name = (full_name or "").strip()
+    if not clean_user or len(clean_user) < 3 or " " in clean_user:
+        raise ValueError("Username must be at least 3 characters with no spaces.")
+    if not clean_name:
+        raise ValueError("Full name is required.")
+    if role not in ("admin", "faculty"):
+        role = "faculty"
+
+    pw_hash = hash_password(password)
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(cursor, "SELECT 1 FROM users WHERE username = ?", (clean_user,), pg=pg)
+        if cursor.fetchone():
+            raise ValueError(f"Username '{clean_user}' already exists.")
+
+        _exec(
+            cursor,
+            """
+            INSERT INTO users (username, full_name, email, role, password_hash, is_active, created_at)
+            VALUES (?, ?, ?, ?, ?, 1, ?);
+            """,
+            (clean_user, clean_name, (email or "").strip(), role, pw_hash, now),
+            pg=pg,
+        )
+        conn.commit()
+
+    return {
+        "username": clean_user,
+        "full_name": clean_name,
+        "email": (email or "").strip(),
+        "role": role,
+        "is_active": True,
+        "created_at": now,
+    }
+
+
+def authenticate_user(username: str, password: str) -> Optional[Dict[str, Any]]:
+    """Verifies credentials and returns user profile dict if valid and active."""
+    init_db()
+    clean_user = (username or "").strip().lower()
+    if not clean_user or not password:
+        return None
+
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(
+            cursor,
+            "SELECT username, full_name, email, role, password_hash, is_active FROM users WHERE username = ?",
+            (clean_user,),
+            pg=pg,
+        )
+        row = cursor.fetchone()
+        if not row or not int(row["is_active"]):
+            return None
+        if not verify_password(password, row["password_hash"]):
+            return None
+
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        _exec(
+            cursor,
+            "UPDATE users SET last_login_at = ? WHERE username = ?",
+            (now, clean_user),
+            pg=pg,
+        )
+        conn.commit()
+
+        return {
+            "username": row["username"],
+            "full_name": row["full_name"],
+            "email": row["email"] or "",
+            "role": row["role"],
+        }
+
+
+def list_users() -> List[Dict[str, Any]]:
+    """Lists all user accounts (without password hashes)."""
+    init_db()
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(
+            cursor,
+            "SELECT username, full_name, email, role, is_active, created_at, last_login_at FROM users ORDER BY created_at ASC",
+            (),
+            pg=pg,
+        )
+        return [dict(r) for r in cursor.fetchall()]
+
+
+def update_user_password(username: str, new_password: str) -> bool:
+    """Updates a user's password."""
+    init_db()
+    clean_user = (username or "").strip().lower()
+    pw_hash = hash_password(new_password)
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(
+            cursor,
+            "UPDATE users SET password_hash = ? WHERE username = ?",
+            (pw_hash, clean_user),
+            pg=pg,
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def set_user_active(username: str, is_active: bool) -> bool:
+    """Enables or disables a user account."""
+    init_db()
+    clean_user = (username or "").strip().lower()
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(
+            cursor,
+            "UPDATE users SET is_active = ? WHERE username = ?",
+            (1 if is_active else 0, clean_user),
+            pg=pg,
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def delete_user(username: str) -> bool:
+    """Deletes a user account."""
+    init_db()
+    clean_user = (username or "").strip().lower()
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(cursor, "DELETE FROM users WHERE username = ?", (clean_user,), pg=pg)
+        conn.commit()
+        return cursor.rowcount > 0

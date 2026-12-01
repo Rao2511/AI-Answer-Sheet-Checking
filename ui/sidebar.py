@@ -308,6 +308,65 @@ def render_sidebar():
             st.caption(f"👤 Signed in: **{user_label}**")
             if st.button("🚪 Log out", key="btn_sso_logout", use_container_width=True):
                 st.logout()
+        elif auth_mode == "local_accounts":
+            user_label = st.session_state.get("authenticated_user", "Faculty")
+            uname = st.session_state.get("authenticated_username", "")
+            urole = st.session_state.get("authenticated_role", "faculty")
+            st.caption(f"👤 **{user_label}** (`{urole}`)")
+
+            with st.expander("🔑 Account & Users", expanded=False):
+                from core.auth import (
+                    create_user,
+                    delete_user,
+                    list_users,
+                    set_user_active,
+                    update_user_password,
+                )
+
+                st.markdown("**Change My Password**")
+                new_pw = st.text_input("New password (min 6 chars)", type="password", key="chg_pw_input")
+                if st.button("Update Password", key="btn_upd_pw", use_container_width=True):
+                    try:
+                        update_user_password(uname, new_pw)
+                        st.success("Password updated.")
+                    except Exception as e:
+                        st.error(str(e))
+
+                if urole == "admin":
+                    st.divider()
+                    st.markdown("**Add Faculty Account**")
+                    f_name = st.text_input("Full Name", key="add_u_name")
+                    f_user = st.text_input("Username", key="add_u_user")
+                    f_role = st.selectbox("Role", ["faculty", "admin"], key="add_u_role")
+                    f_pw = st.text_input("Initial Password", type="password", key="add_u_pw")
+                    if st.button("➕ Create User", key="btn_add_user", use_container_width=True):
+                        try:
+                            create_user(f_user, f_pw, f_name, role=f_role)
+                            st.success(f"Created user `{f_user.strip().lower()}`.")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(str(e))
+
+                    st.markdown("**Registered Users**")
+                    for u in list_users():
+                        status_tag = "active" if u["is_active"] else "disabled"
+                        st.caption(f"• `{u['username']}` — {u['full_name']} ({u['role']}, {status_tag})")
+                        if u["username"] != uname:
+                            c_u1, c_u2 = st.columns(2)
+                            with c_u1:
+                                toggle_lbl = "Disable" if u["is_active"] else "Enable"
+                                if st.button(toggle_lbl, key=f"tog_{u['username']}", use_container_width=True):
+                                    set_user_active(u["username"], not bool(u["is_active"]))
+                                    st.rerun()
+                            with c_u2:
+                                if st.button("Delete", key=f"del_{u['username']}", use_container_width=True):
+                                    delete_user(u["username"])
+                                    st.rerun()
+
+            if st.button("🚪 Log out", key="btn_local_logout", use_container_width=True):
+                for k in ("authenticated", "authenticated_user", "authenticated_username", "authenticated_role", "auth_mode"):
+                    st.session_state.pop(k, None)
+                st.rerun()
         elif auth_mode == "password" and st.session_state.get("authenticated"):
             if st.button("🚪 Log out", key="btn_pwd_logout", use_container_width=True):
                 st.session_state["authenticated"] = False

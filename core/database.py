@@ -228,6 +228,22 @@ def init_db():
             """
         )
 
+        cursor.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS users (
+                id {pk_auto},
+                username TEXT UNIQUE NOT NULL,
+                full_name TEXT NOT NULL,
+                email TEXT,
+                role TEXT NOT NULL DEFAULT 'faculty',
+                password_hash TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                last_login_at TEXT
+            );
+            """
+        )
+
         # Lightweight migrations for older SQLite/Postgres databases
         if pg:
             cursor.execute(
@@ -252,6 +268,7 @@ def init_db():
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_sessions_created ON exam_sessions(created_at DESC);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_review_log_session ON review_log(session_id);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_batch_jobs_session ON batch_jobs(session_id);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);")
         conn.commit()
 
 

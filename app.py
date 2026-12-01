@@ -108,9 +108,9 @@ def _sso_configured() -> bool:
 def require_login() -> bool:
     """
     Authentication gate:
-    1. If `[auth]` OIDC / University SSO is configured in `.streamlit/secrets.toml`, uses `st.login()`.
-    2. Otherwise enforces `APP_PASSWORD` (env var or `.streamlit/secrets.toml`).
-    3. Set `ALLOW_NO_PASSWORD=1` only for local development.
+    1. University OIDC / SSO (`st.login()`) if `[auth]` is configured in `.streamlit/secrets.toml`.
+    2. Built-in Faculty Accounts (SQLite/PostgreSQL `users` table) with first-time Admin setup.
+    3. Shared `APP_PASSWORD` fallback if configured in env/secrets.
     """
     if _sso_configured():
         if getattr(st.user, "is_logged_in", False):
@@ -125,28 +125,79 @@ def require_login() -> bool:
             st.login()
         return False
 
-    expected = _get_setting("APP_PASSWORD")
-    if not expected:
-        if _get_setting("ALLOW_NO_PASSWORD") == "1":
-            st.session_state["auth_mode"] = "local_dev"
-            st.sidebar.warning("🔓 Running without a password (ALLOW_NO_PASSWORD=1). Local use only.")
-            return True
-        st.error(
-            "🔒 APP_PASSWORD is not configured. Set it as an environment variable or in "
-            "`.streamlit/secrets.toml` (or configure `[auth]` SSO), or set `ALLOW_NO_PASSWORD=1` for local development."
-        )
-        return False
     if st.session_state.get("authenticated"):
-        st.session_state["auth_mode"] = "password"
+        if not st.session_state.get("auth_mode"):
+            st.session_state["auth_mode"] = "local_accounts"
         return True
-    st.title("🔒 Faculty Login")
-    pwd = st.text_input("Password", type="password")
-    if st.button("Log in", type="primary"):
-        if hmac.compare_digest(pwd.encode(), expected.encode()):
-            st.session_state["authenticated"] = True
-            st.rerun()
+
+    from core.auth import authenticate_user, count_users, create_user
+
+    n_users = count_users()
+    expected = _get_setting("APP_PASSWORD")
+
+    if n_users == 0 and not expected and _get_setting("ALLOW_NO_PASSWORD") == "1":
+        st.session_state["auth_mode"] = "local_dev"
+        st.sidebar.warning("🔓 Running without a password (ALLOW_NO_PASSWORD=1). Local use only.")
+        return True
+
+    col_spacer1, col_card, col_spacer2 = st.columns([1, 1.6, 1])
+    with col_card:
+        if n_users == 0:
+            st.title("🎓 upGrad SOT — Setup Admin Account")
+            st.markdown(
+                "Create the first **Administrator** account to secure the Answer Sheet Grader. "
+                "You can add more faculty/reviewer accounts after signing in."
+            )
+            with st.form("setup_admin_form"):
+                full_name = st.text_input("Full Name", placeholder="e.g. Dr. Bhavinhya Rao")
+                email = st.text_input("Email (optional)", placeholder="faculty@upgrad.com")
+                username = st.text_input("Username", placeholder="e.g. admin")
+                pw1 = st.text_input("Password (min 6 chars)", type="password")
+                pw2 = st.text_input("Confirm Password", type="password")
+                submitted = st.form_submit_button("🚀 Create Admin & Sign In", type="primary", use_container_width=True)
+                if submitted:
+                    if pw1 != pw2:
+                        st.error("Passwords do not match.")
+                    else:
+                        try:
+                            user = create_user(username, pw1, full_name, email=email, role="admin")
+                            st.session_state["authenticated"] = True
+                            st.session_state["auth_mode"] = "local_accounts"
+                            st.session_state["authenticated_user"] = user["full_name"]
+                            st.session_state["authenticated_username"] = user["username"]
+                            st.session_state["authenticated_role"] = user["role"]
+                            st.rerun()
+                        except Exception as e:
+                            st.error(str(e))
         else:
-            st.error("Incorrect password.")
+            st.title("🔐 Faculty Sign In")
+            st.markdown("Sign in with your faculty account to access upGrad School of Technology Answer Sheet Grader.")
+            with st.form("faculty_login_form"):
+                username = st.text_input("Username", placeholder="username")
+                pwd = st.text_input("Password", type="password")
+                submitted = st.form_submit_button("🔓 Sign In", type="primary", use_container_width=True)
+                if submitted:
+                    user = authenticate_user(username, pwd)
+                    if user:
+                        st.session_state["authenticated"] = True
+                        st.session_state["auth_mode"] = "local_accounts"
+                        st.session_state["authenticated_user"] = user["full_name"]
+                        st.session_state["authenticated_username"] = user["username"]
+                        st.session_state["authenticated_role"] = user["role"]
+                        st.rerun()
+                    else:
+                        st.error("Invalid username or password, or account is disabled.")
+
+        if expected:
+            with st.expander("Or sign in with shared Access Password", expanded=(n_users == 0)):
+                shared_pwd = st.text_input("Shared Access Password", type="password", key="shared_app_pwd")
+                if st.button("Log in with Access Password", key="btn_shared_pwd"):
+                    if hmac.compare_digest(shared_pwd.encode(), expected.encode()):
+                        st.session_state["authenticated"] = True
+                        st.session_state["auth_mode"] = "password"
+                        st.rerun()
+                    else:
+                        st.error("Incorrect access password.")
     return False
 
 
