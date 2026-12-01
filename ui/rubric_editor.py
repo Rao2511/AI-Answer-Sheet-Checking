@@ -104,14 +104,68 @@ def render_rubric_editor():
                 model_answer=model_ans,
                 criteria=updated_criteria
             ))
-            
+
+    st.divider()
+    st.subheader("🎯 Optional / Choice Section Rules (Best N of M)")
+    st.caption(
+        "Optional: If students only attempt N out of M questions in a section (e.g., 'Attempt any 4 of 6'), "
+        "define a rule here so only the highest-scoring N attempts count toward the total."
+    )
+    from core.models import ChoiceRule
+    existing_rules = list(getattr(rubric, "choice_rules", None) or [])
+    if "num_choice_rules_override" not in st.session_state:
+        st.session_state["num_choice_rules_override"] = len(existing_rules)
+
+    rc1, rc2 = st.columns([1, 4])
+    with rc1:
+        if st.button("➕ Add Choice Group", key="btn_add_choice_rule"):
+            st.session_state["num_choice_rules_override"] = max(
+                len(existing_rules), st.session_state["num_choice_rules_override"]
+            ) + 1
+            st.rerun()
+
+    rule_count = max(len(existing_rules), st.session_state.get("num_choice_rules_override", 0))
+    updated_choice_rules = []
+    q_options = [q.question_number for q in updated_questions]
+
+    for idx_r in range(rule_count):
+        base_r = existing_rules[idx_r] if idx_r < len(existing_rules) else ChoiceRule(
+            group_name=f"Optional Group {idx_r + 1}", question_numbers=[], required_count=1
+        )
+        c1, c2, c3 = st.columns([2, 3, 1])
+        with c1:
+            g_name = st.text_input("Section Name", value=base_r.group_name, key=f"cr_name_{idx_r}")
+        with c2:
+            valid_defaults = [qn for qn in base_r.question_numbers if qn in q_options]
+            g_qs = st.multiselect(
+                "Questions in Group",
+                options=q_options,
+                default=valid_defaults,
+                key=f"cr_qs_{idx_r}",
+            )
+        with c3:
+            g_req = st.number_input(
+                "Count Best N",
+                min_value=1,
+                max_value=max(1, len(q_options)),
+                value=min(int(base_r.required_count), max(1, len(q_options))),
+                step=1,
+                key=f"cr_req_{idx_r}",
+            )
+        if g_qs:
+            updated_choice_rules.append(
+                ChoiceRule(group_name=g_name or f"Group {idx_r + 1}", question_numbers=g_qs, required_count=int(g_req))
+            )
+
     if st.button("💾 Save Changes", type="primary"):
         rubric.exam_title = exam_title
         rubric.subject = subject
         rubric.total_marks = total_marks
         rubric.instructions = instructions if instructions else None
         rubric.questions = updated_questions
+        rubric.choice_rules = updated_choice_rules
         st.session_state['parsed_rubric'] = rubric
+        st.session_state["num_choice_rules_override"] = len(updated_choice_rules)
 
         # Save changes to database
         from core.database import save_or_update_session
@@ -126,4 +180,4 @@ def render_rubric_editor():
             question_paper_text=getattr(rubric, "question_paper_text", None),
             status="parsed",
         )
-        st.success("✅ Rubric updated and saved to database!")
+        st.success("✅ Rubric and choice rules updated and saved to database!")

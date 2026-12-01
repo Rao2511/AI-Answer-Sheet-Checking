@@ -261,7 +261,7 @@ def test_override_preserves_ai_marks_and_logs(tmp_path, monkeypatch):
     from core import database
     monkeypatch.setattr(database, "DATA_DIR", str(tmp_path))
     monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "t.db"))
-    monkeypatch.setattr(database, "_DB_INITIALIZED", False)
+    monkeypatch.setattr(database, "_DB_INITIALIZED_KEY", None)
 
     rubric = make_rubric()
     out = GradingOutput(assessments=[QuestionAssessment(
@@ -303,3 +303,126 @@ def test_accuracy_comparison():
     assert report["n"] == 3
     assert report["unmatched_teacher_rows"] == 1
     assert report["overall"]["mean_abs_error"] == pytest.approx(1 / 3, abs=1e-3)
+
+
+# ─── Choice rules (Best N of M), DPDP privacy, Ollama cleanup & Batch API ────
+
+def test_best_n_choice_rule_scoring():
+    from core.models import ChoiceRule
+
+    rubric = ExamRubric(
+        exam_title="Optional Exam",
+        total_marks=0,
+        questions=[
+            QuestionRubric(question_number="1", question_type=QuestionType.SUBJECTIVE, max_marks=5, model_answer="A"),
+            QuestionRubric(question_number="2", question_type=QuestionType.SUBJECTIVE, max_marks=5, model_answer="B"),
+            QuestionRubric(question_number="3", question_type=QuestionType.SUBJECTIVE, max_marks=5, model_answer="C"),
+        ],
+        choice_rules=[ChoiceRule(group_name="Section A", question_numbers=["1", "2", "3"], required_count=2)],
+    )
+    out = GradingOutput(assessments=[
+        QuestionAssessment(question_number="1", attempted=True, segment_ids=["S1"],
+                           criterion_verdicts=[CriterionVerdict(criterion_index=0, verdict="partially_met", partial_marks=2)]),
+        QuestionAssessment(question_number="2", attempted=True, segment_ids=["S2"],
+                           criterion_verdicts=[CriterionVerdict(criterion_index=0, verdict="met")]),
+        QuestionAssessment(question_number="3", attempted=True, segment_ids=["S3"],
+                           criterion_verdicts=[CriterionVerdict(criterion_index=0, verdict="partially_met", partial_marks=4)]),
+    ])
+    segs = [seg("S1", "1", 1, "a"), seg("S2", "2", 1, "b"), seg("S3", "3", 1, "c")]
+    res = build_student_result(rubric, out, segs)
+    by_q = {q.question_number: q for q in res.results}
+
+    # Best 2 are Q2 (5) and Q3 (4) = 9; Q1 (2) excluded; max marks = 10
+    assert by_q["2"].counted_in_total is True
+    assert by_q["3"].counted_in_total is True
+    assert by_q["1"].counted_in_total is False
+    assert res.total_marks_awarded == 9.0
+    assert res.total_max_marks == 10.0
+    assert any("excluded extra attempt" in w for w in res.warnings)
+
+
+def test_dpdp_header_masking_and_prompt():
+    import io
+    from PIL import Image
+    from core.pdf_processor import mask_top_header_band
+
+    assert "personal student names" in grading_engine.TRANSCRIPTION_PROMPT.lower()
+    assert "[redacted_name]" in grading_engine.TRANSCRIPTION_PROMPT.lower()
+
+    img = Image.new("RGB", (200, 200), color=(0, 0, 0))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG")
+    masked = mask_top_header_band(buf.getvalue(), fraction=0.2)
+    out_img = Image.open(io.BytesIO(masked))
+    # Top band becomes white while bottom stays dark
+    assert out_img.getpixel((100, 10))[0] > 240
+    assert out_img.getpixel((100, 150))[0] < 20
+
+
+def test_no_ollama_left_in_core():
+    core_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core")
+    for fn in ("ai_client.py", "handwriting_ocr.py", "rubric_parser.py", "grading_engine.py"):
+        text = open(os.path.join(core_dir, fn)).read().lower()
+        assert "ollama" not in text, f"Found leftover 'ollama' reference in {fn}"
+
+
+def test_batch_grader_two_stage_flow(tmp_path, monkeypatch):
+    import fitz
+    from core import batch_grader, database
+
+    monkeypatch.setattr(database, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "batch.db"))
+    monkeypatch.setattr(database, "_DB_INITIALIZED_KEY", None)
+
+    doc = fitz.open()
+    doc.new_page()
+    pdf_bytes = doc.tobytes()
+
+    submitted = []
+    def fake_submit(provider, model_name, api_key, workspace_id, items, response_schema, system_prompt=None, display_name=""):
+        bid = f"batch_{len(submitted) + 1}"
+        submitted.append({"id": bid, "items": items, "schema": response_schema.__name__})
+        return bid
+
+    def fake_status(batch_id, provider, api_key, workspace_id=""):
+        return {"done": True, "failed": False, "raw_state": "ended", "succeeded": 1, "errored": 0}
+
+    def fake_fetch(batch_id, provider, api_key, workspace_id, ordered_custom_ids):
+        if batch_id == "batch_1":
+            return {
+                ordered_custom_ids[0]: SheetTranscription(segments=[
+                    TranscribedSegment(question_label="1", page_number=1, text="2x=4, x=2"),
+                    TranscribedSegment(question_label="2a", page_number=1, text="(c)"),
+                ]).model_dump_json()
+            }
+        return {
+            cid: GradingOutput(assessments=[
+                QuestionAssessment(question_number="1", attempted=True, segment_ids=["S1"],
+                                   criterion_verdicts=[CriterionVerdict(criterion_index=i, verdict="met") for i in range(3)]),
+                QuestionAssessment(question_number="2a", attempted=True, segment_ids=["S2"],
+                                   criterion_verdicts=[CriterionVerdict(criterion_index=0, verdict="met")]),
+            ]).model_dump_json()
+            for cid in ordered_custom_ids
+        }
+
+    monkeypatch.setattr(batch_grader, "_submit_provider_batch", fake_submit)
+    monkeypatch.setattr(batch_grader, "get_batch_status", fake_status)
+    monkeypatch.setattr(batch_grader, "_fetch_batch_outputs", fake_fetch)
+
+    rubric = make_rubric()
+    jobs = [{"label": "Roll 101", "filename": "Roll_101.pdf", "bytes": pdf_bytes, "rotation": 0}]
+    b1 = batch_grader.submit_transcription_batch(
+        "sess_b", jobs, rubric, api_key="sk-ant-test", model_name="claude-sonnet-5-5",
+        provider="Anthropic Claude", grading_passes=2,
+    )
+    assert b1 == "batch_1"
+
+    step1 = batch_grader.advance_or_collect_batch(b1, rubric, api_key="sk-ant-test", pdf_bytes_map={"Roll_101.pdf": pdf_bytes})
+    assert step1["stage"] == "grade" and step1["new_batch_id"] == "batch_2"
+
+    step2 = batch_grader.advance_or_collect_batch("batch_2", rubric, api_key="sk-ant-test", pdf_bytes_map={"Roll_101.pdf": pdf_bytes})
+    assert step2["completed"] is True
+    loaded = database.load_full_session("sess_b")["grading_session"]
+    assert loaded.total_students == 1
+    assert loaded.student_results[0].total_marks_awarded == 6.0
+

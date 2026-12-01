@@ -201,7 +201,7 @@ def generate_report_bytes(session: GradingSession) -> Tuple[bytes, bytes]:
     # Sheet 4: Question Detail (audit trail — one row per student per question)
     ws_detail = wb.create_sheet(title="Question Detail")
     ws_detail.append([
-        "Student ID/Name", "Source File", "Question", "Attempted", "AI Marks", "Final Marks",
+        "Student ID/Name", "Source File", "Question", "Attempted", "Counted in Total", "AI Marks", "Final Marks",
         "Max Marks", "Reviewed By", "Review Note", "Pending Review Reasons", "Model", "Prompt Version",
     ])
     for result in session.student_results:
@@ -212,6 +212,7 @@ def generate_report_bytes(session: GradingSession) -> Tuple[bytes, bytes]:
                 getattr(result, "source_filename", None) or "",
                 str(q_res.question_number),
                 "Yes" if getattr(q_res, "attempted", True) else "No",
+                "Yes" if getattr(q_res, "counted_in_total", True) else "No (Extra Choice)",
                 ai_m,
                 q_res.marks_awarded,
                 q_res.max_marks,

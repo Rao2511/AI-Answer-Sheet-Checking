@@ -50,7 +50,7 @@ def _extract_text_from_pdf(file_bytes: bytes) -> str:
 
 import re
 from core.models import QuestionRubric, QuestionType, GradingCriterion
-from core.ai_client import generate_content_with_fallback, repair_truncated_json, _safe_log
+from core.ai_client import generate_content_with_fallback, _safe_log
 
 
 def _build_fallback_rubric(raw_text: str) -> ExamRubric:
@@ -141,16 +141,19 @@ def _structure_rubric_with_ai(
     model_name: Optional[str] = None,
     workspace_id: Optional[str] = None,
     provider: Optional[str] = None,
-    endpoint: Optional[str] = None,
     question_paper_text: Optional[str] = None,
 ) -> ExamRubric:
     """
-    Converts raw text (rubric, question paper, or both) into a structured ExamRubric object using Claude, Gemini, or Local Ollama.
-    Incorporates token-budget prompts, cross-referencing, and JSON repair.
+    Converts raw text (rubric, question paper, or both) into a structured ExamRubric object using Claude or Gemini.
     """
     try:
         trimmed_rubric = raw_text[:25000] if len(raw_text) > 25000 else raw_text
         trimmed_qp = question_paper_text[:25000] if (question_paper_text and len(question_paper_text) > 25000) else question_paper_text
+
+        choice_instruction = (
+            "   - 'choice_rules': if any section says 'Attempt any N of M questions' or gives optional choice groups, "
+            "add entries with group_name, question_numbers, and required_count (N); otherwise [].\n"
+        )
 
         if trimmed_qp and trimmed_rubric:
             prompt = (
@@ -167,6 +170,7 @@ def _structure_rubric_with_ai(
                 "   - 'max_marks': number (float) matching the exam paper/rubric\n"
                 "   - 'model_answer': the correct solution or model answer from the rubric\n"
                 "   - 'criteria': list of 1-4 concise grading steps (step_description, allocated_marks, keywords_or_formula)\n"
+                f"{choice_instruction}"
                 "4. Keep descriptions concise to stay within token limits.\n"
                 "5. Make sure total_marks matches the exam total.\n\n"
                 f"### OFFICIAL QUESTION PAPER:\n{trimmed_qp}\n\n"
@@ -185,7 +189,8 @@ def _structure_rubric_with_ai(
                 "   - 'max_marks': number (float) as indicated on the paper (default to 5.0 if not specified)\n"
                 "   - 'model_answer': expert correct answer or solution\n"
                 "   - 'criteria': 1-4 step-by-step grading criteria allocating marks\n"
-                "4. Make sure total_marks matches the sum of question max_marks.\n\n"
+                f"{choice_instruction}"
+                "4. Make sure total_marks matches the exam total.\n\n"
                 f"### OFFICIAL QUESTION PAPER:\n{trimmed_qp}"
             )
         else:
@@ -200,18 +205,14 @@ def _structure_rubric_with_ai(
                 "   - 'max_marks': number (float)\n"
                 "   - 'model_answer': brief correct solution or expected answer\n"
                 "   - 'criteria': list of 1-4 concise grading steps (step_description, allocated_marks, keywords_or_formula)\n"
+                f"{choice_instruction}"
                 "3. Keep all descriptions brief and concise to stay within output limits.\n"
-                "4. Make sure total_marks matches the sum of question max_marks.\n\n"
+                "4. Make sure total_marks matches the exam total.\n\n"
                 f"Document Text:\n{trimmed_rubric}"
             )
 
-        from core.ai_client import is_claude_key, is_local_provider
-        if is_local_provider(provider, api_key):
-            default_pref = "qwen2.5-vl:7b"
-        elif is_claude_key(api_key, provider):
-            default_pref = "claude-sonnet-5-5"
-        else:
-            default_pref = "gemini-2.5-flash"
+        from core.ai_client import is_claude_key
+        default_pref = "claude-sonnet-5-5" if is_claude_key(api_key, provider) else "gemini-2.5-flash"
 
         json_text = generate_content_with_fallback(
             api_key=api_key,
@@ -220,15 +221,9 @@ def _structure_rubric_with_ai(
             preferred_model=model_name or default_pref,
             provider=provider,
             workspace_id=workspace_id,
-            endpoint=endpoint,
         )
 
-        try:
-            rubric_obj = ExamRubric.model_validate_json(json_text)
-        except Exception:
-            repaired = repair_truncated_json(json_text, validator=ExamRubric.model_validate_json)
-            rubric_obj = ExamRubric.model_validate_json(repaired)
-
+        rubric_obj = ExamRubric.model_validate_json(json_text)
         if question_paper_text:
             rubric_obj.question_paper_text = question_paper_text
         return rubric_obj
@@ -240,8 +235,8 @@ def _structure_rubric_with_ai(
             if question_paper_text:
                 fallback.question_paper_text = question_paper_text
             return fallback
-        except Exception as fb_err:
-            raise RuntimeError(f"Failed to structure rubric with AI: {e}")
+        except Exception:
+            raise RuntimeError(f"Failed to structure rubric with AI: {e}") from e
 
 
 def parse_rubric_document(
@@ -251,7 +246,6 @@ def parse_rubric_document(
     model_name: Optional[str] = None,
     workspace_id: Optional[str] = None,
     provider: Optional[str] = None,
-    endpoint: Optional[str] = None,
     question_paper_bytes: Optional[bytes] = None,
     question_paper_filename: Optional[str] = None,
 ) -> ExamRubric:
@@ -279,6 +273,5 @@ def parse_rubric_document(
         model_name=model_name,
         workspace_id=workspace_id,
         provider=provider,
-        endpoint=endpoint,
         question_paper_text=qp_text if qp_text.strip() else None,
     )

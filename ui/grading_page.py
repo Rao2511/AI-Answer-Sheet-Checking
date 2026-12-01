@@ -113,7 +113,7 @@ def render_grading_page():
             "only the first part will be sent to the AI. Make sure the rubric contains each question's text."
         )
 
-    with st.expander("⚙️ Grading settings", expanded=False):
+    with st.expander("⚙️ Grading settings & DPDP privacy", expanded=False):
         g1, g2, g3 = st.columns(3)
         with g1:
             grading_passes = st.radio(
@@ -133,39 +133,24 @@ def render_grading_page():
                 "Pages per transcription request", 1, 8, 4, key="cfg_pages_per_request",
                 help="Answers that continue across requests are stitched together automatically.",
             )
-        attach_images = st.checkbox(
-            "Also send page images to the grading step (helps with diagrams; costs more)",
-            value=True, key="cfg_attach_images",
-        )
+        c_opt1, c_opt2 = st.columns(2)
+        with c_opt1:
+            attach_images = st.checkbox(
+                "Also send page images to the grading step (helps with diagrams; costs more)",
+                value=True, key="cfg_attach_images",
+            )
+        with c_opt2:
+            mask_header_band = st.checkbox(
+                "DPDP Privacy: Mask top 14% header of Page 1 (hides student names before AI upload)",
+                value=False, key="cfg_mask_header_band",
+            )
         st.caption(
             f"Model is pinned to **{selected_model_name}** for every student in this run. "
-            "If it is unavailable, grading stops with an error instead of switching models."
+            "Student identities come from file names (roll numbers), never from personal names in prompts."
         )
 
-    # Grade button
-    if st.button("🚀 Start Grading", type="primary", use_container_width=True):
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-        from core.database import save_student_evaluation, save_entire_grading_session, save_or_update_session
-
-        rubric.total_marks = float(configured_total)
-        current_sid = st.session_state.get("session_id") or str(uuid.uuid4())[:8]
-        st.session_state["session_id"] = current_sid
-        session = GradingSession(session_id=current_sid, exam_rubric=rubric)
-        # Make sure the parent exam record exists before saving any student results
-        save_or_update_session(
-            current_sid,
-            exam_title=rubric.exam_title or "Examination",
-            subject=rubric.subject,
-            total_marks=float(configured_total),
-            instructions=rubric.instructions,
-            rubric=rubric,
-            question_paper_text=getattr(rubric, "question_paper_text", None),
-            status="grading",
-        )
-
-        # Student identity comes from the FILE NAME (e.g. roll number), never from the AI,
-        # so a misread name can't merge two students' results.
-        jobs = []
+    def _build_jobs():
+        jobs_list = []
         seen_labels = {}
         for pdf in pdfs:
             label = pdf.name.rsplit(".", 1)[0].replace("_", " ").strip()
@@ -174,75 +159,174 @@ def render_grading_page():
                 label = f"{label} ({seen_labels[label]})"
             else:
                 seen_labels[label] = 1
-            jobs.append({
+            jobs_list.append({
                 "label": label,
                 "filename": pdf.name,
                 "bytes": pdf.getvalue(),
                 "rotation": st.session_state.get(f"rot_offset_{pdf.name}", 0),
             })
+        return jobs_list
 
-        def _grade_one(job):
-            pages = render_pdf_pages(
-                job["bytes"], dpi=180, enhance_handwriting=True, rotation_offset=job["rotation"],
-            )
-            result = grade_student_exam(
-                page_images=[p.image_bytes for p in pages],
+    mode_rt, mode_batch = st.tabs(["⚡ Real-Time Parallel Grading", "🌙 Overnight Batch API (~50% cheaper)"])
+
+    with mode_rt:
+        if st.button("🚀 Start Real-Time Grading", type="primary", use_container_width=True):
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            from core.ai_client import create_gemini_cache, delete_gemini_cache, is_claude_key, resolve_model_name
+            from core.database import save_student_evaluation, save_entire_grading_session, save_or_update_session
+            from core.grading_engine import build_grading_system_prompt
+
+            rubric.total_marks = float(configured_total)
+            current_sid = st.session_state.get("session_id") or str(uuid.uuid4())[:8]
+            st.session_state["session_id"] = current_sid
+            session = GradingSession(session_id=current_sid, exam_rubric=rubric)
+            save_or_update_session(
+                current_sid,
+                exam_title=rubric.exam_title or "Examination",
+                subject=rubric.subject,
+                total_marks=float(configured_total),
+                instructions=rubric.instructions,
                 rubric=rubric,
-                api_key=api_key,
-                model_name=selected_model_name,
-                workspace_id=ws_id,
-                exam_total_marks=configured_total,
-                provider=provider,
-                pages_per_request=pages_per_request,
-                attach_images_to_grading=attach_images,
-                grading_passes=grading_passes,
+                question_paper_text=getattr(rubric, "question_paper_text", None),
+                status="grading",
             )
-            result.student_name_or_id = job["label"]
-            result.source_filename = job["filename"]
-            return result
 
-        progress_bar = st.progress(0, text=f"Grading {num_students} answer sheet(s)…")
-        log_box = st.container()
-        errors = []
-        results_by_label = {}
-        done = 0
+            jobs = _build_jobs()
+            gemini_cache_name = None
+            pinned = resolve_model_name(api_key, provider, selected_model_name)
+            if not is_claude_key(api_key, provider):
+                gemini_cache_name = create_gemini_cache(api_key, pinned, build_grading_system_prompt(rubric))
 
-        with ThreadPoolExecutor(max_workers=concurrency) as pool:
-            futures = {pool.submit(_grade_one, job): job for job in jobs}
-            for fut in as_completed(futures):
-                job = futures[fut]
-                done += 1
-                try:
-                    result = fut.result()
-                    results_by_label[job["label"]] = result
-                    try:
-                        save_student_evaluation(current_sid, result)
-                    except Exception as db_err:
-                        errors.append(f"{job['label']} was graded but could not be saved to the database: {db_err}")
-                    flag_note = " — ⚠️ needs review" if result.has_flags() else ""
-                    log_box.success(
-                        f"✅ **{job['label']}** — {result.total_marks_awarded:g}/{result.total_max_marks:g} "
-                        f"({result.percentage}%){flag_note}"
+            def _grade_one(job):
+                pages = render_pdf_pages(
+                    job["bytes"], dpi=180, enhance_handwriting=True,
+                    rotation_offset=job["rotation"], mask_header_band=mask_header_band,
+                )
+                result = grade_student_exam(
+                    page_images=[p.image_bytes for p in pages],
+                    rubric=rubric,
+                    api_key=api_key,
+                    model_name=selected_model_name,
+                    workspace_id=ws_id,
+                    exam_total_marks=configured_total,
+                    provider=provider,
+                    pages_per_request=pages_per_request,
+                    attach_images_to_grading=attach_images,
+                    grading_passes=grading_passes,
+                    gemini_cache_name=gemini_cache_name,
+                )
+                result.student_name_or_id = job["label"]
+                result.source_filename = job["filename"]
+                return result
+
+            progress_bar = st.progress(0, text=f"Grading {num_students} answer sheet(s)…")
+            log_box = st.container()
+            errors = []
+            results_by_label = {}
+            done = 0
+
+            try:
+                with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                    futures = {pool.submit(_grade_one, job): job for job in jobs}
+                    for fut in as_completed(futures):
+                        job = futures[fut]
+                        done += 1
+                        try:
+                            result = fut.result()
+                            results_by_label[job["label"]] = result
+                            try:
+                                save_student_evaluation(current_sid, result)
+                            except Exception as db_err:
+                                errors.append(f"{job['label']} was graded but could not be saved to the database: {db_err}")
+                            flag_note = " — ⚠️ needs review" if result.has_flags() else ""
+                            log_box.success(
+                                f"✅ **{job['label']}** — {result.total_marks_awarded:g}/{result.total_max_marks:g} "
+                                f"({result.percentage}%){flag_note}"
+                            )
+                        except Exception as e:
+                            error_msg = f"Error grading {job['label']}: {e}"
+                            errors.append(error_msg)
+                            log_box.error(f"❌ {error_msg}")
+                        progress_bar.progress(done / num_students, text=f"Graded {done}/{num_students}")
+            finally:
+                if gemini_cache_name:
+                    delete_gemini_cache(api_key, gemini_cache_name)
+
+            for job in jobs:
+                if job["label"] in results_by_label:
+                    session.add_result(results_by_label[job["label"]])
+
+            try:
+                save_entire_grading_session(session)
+            except Exception as db_err:
+                errors.append(f"Could not save the grading session to the database: {db_err}")
+            st.session_state["grading_session"] = session
+            st.session_state["grading_errors"] = errors
+            st.session_state["pdf_bytes_map"] = {job["filename"]: job["bytes"] for job in jobs}
+            st.rerun()
+
+    with mode_batch:
+        st.markdown(
+            "Submit all students to Anthropic's Message Batches API or Gemini's Batch API (~50% lower API cost, "
+            "usually finishes in minutes to a few hours). Step 1 transcribes asynchronously; then Step 2 grades and scores."
+        )
+        from core.batch_grader import advance_or_collect_batch, submit_transcription_batch
+        from core.database import list_batch_jobs
+
+        current_sid = st.session_state.get("session_id") or str(uuid.uuid4())[:8]
+        st.session_state["session_id"] = current_sid
+
+        if st.button("🌙 Submit Overnight Batch (Step 1: Transcribe)", use_container_width=True):
+            try:
+                jobs = _build_jobs()
+                st.session_state["pdf_bytes_map"] = {job["filename"]: job["bytes"] for job in jobs}
+                with st.spinner("Rendering answer sheets and submitting batch to AI provider..."):
+                    b_id = submit_transcription_batch(
+                        session_id=current_sid,
+                        jobs=jobs,
+                        rubric=rubric,
+                        api_key=api_key,
+                        model_name=selected_model_name,
+                        provider=provider,
+                        workspace_id=ws_id,
+                        pages_per_request=pages_per_request,
+                        exam_total_marks=configured_total,
+                        grading_passes=grading_passes,
+                        attach_images_to_grading=attach_images,
+                        mask_header_band=mask_header_band,
                     )
-                except Exception as e:
-                    error_msg = f"Error grading {job['label']}: {e}"
-                    errors.append(error_msg)
-                    log_box.error(f"❌ {error_msg}")
-                progress_bar.progress(done / num_students, text=f"Graded {done}/{num_students}")
+                st.success(f"✅ Batch submitted! Batch ID: `{b_id}`")
+                st.rerun()
+            except Exception as be:
+                st.error(f"Batch submission failed: {be}")
 
-        # Keep upload order in the session
-        for job in jobs:
-            if job["label"] in results_by_label:
-                session.add_result(results_by_label[job["label"]])
-
-        try:
-            save_entire_grading_session(session)
-        except Exception as db_err:
-            errors.append(f"Could not save the grading session to the database: {db_err}")
-        st.session_state["grading_session"] = session
-        st.session_state["grading_errors"] = errors
-        st.session_state["pdf_bytes_map"] = {job["filename"]: job["bytes"] for job in jobs}
-        st.rerun()
+        active_batches = list_batch_jobs(current_sid)
+        if active_batches:
+            st.markdown("##### 📦 Submitted Batch Jobs (This Session)")
+            for bj in active_batches:
+                c_b1, c_b2 = st.columns([3, 1])
+                c_b1.markdown(
+                    f"**`{bj['batch_id']}`** — Stage: `{bj['stage']}` | Status: `{bj['status']}` | Model: `{bj['model_name']}`"
+                )
+                with c_b2:
+                    if bj["status"] != "completed":
+                        if st.button("🔄 Check / Advance", key=f"chk_batch_{bj['batch_id']}", use_container_width=True):
+                            try:
+                                pdf_map = st.session_state.get("pdf_bytes_map") or {p.name: p.getvalue() for p in pdfs}
+                                outcome = advance_or_collect_batch(
+                                    bj["batch_id"], rubric, api_key, ws_id, pdf_bytes_map=pdf_map
+                                )
+                                if outcome.get("completed"):
+                                    st.session_state["grading_session"] = outcome["grading_session"]
+                                    st.session_state["pdf_bytes_map"] = pdf_map
+                                    st.success("🎉 Batch grading complete and saved!")
+                                elif outcome.get("new_batch_id"):
+                                    st.info(f"Step 1 complete! Submitted Step 2 grading batch: `{outcome['new_batch_id']}`")
+                                else:
+                                    st.info(f"Batch `{bj['batch_id']}` is still running (`{outcome.get('status')}`).")
+                                st.rerun()
+                            except Exception as ce:
+                                st.error(f"Batch check failed: {ce}")
 
     # ── Render Completed Grading Results & Download Student Sheet Reports ──
     session = st.session_state.get("grading_session")

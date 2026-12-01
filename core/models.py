@@ -69,6 +69,22 @@ class QuestionRubric(BaseModel):
     )
 
 
+class ChoiceRule(BaseModel):
+    """Defines an optional/choice section rule (e.g. attempt best N out of M questions)."""
+    group_name: str = Field(
+        default="Optional Section",
+        description="Section or group label (e.g. 'Section B')"
+    )
+    question_numbers: List[str] = Field(
+        default_factory=list,
+        description="List of question numbers in this choice group (e.g. ['4', '5', '6', '7'])"
+    )
+    required_count: int = Field(
+        ge=1,
+        description="Maximum number of questions from this group that count toward total marks (best N)"
+    )
+
+
 class ExamRubric(BaseModel):
     """Complete rubric for an entire exam."""
     exam_title: str = Field(
@@ -87,6 +103,10 @@ class ExamRubric(BaseModel):
     )
     questions: List[QuestionRubric] = Field(
         description="List of all question rubrics"
+    )
+    choice_rules: List[ChoiceRule] = Field(
+        default_factory=list,
+        description="Optional best-N-of-M choice section rules"
     )
     question_paper_text: Optional[str] = Field(
         default=None,
@@ -148,6 +168,10 @@ class GradedQuestion(BaseModel):
     )
     # ── Reliability / audit fields (added in v2 pipeline) ──
     attempted: bool = Field(default=True, description="False if the student did not attempt this question")
+    counted_in_total: bool = Field(
+        default=True,
+        description="False when excluded from exam total by a best-N choice rule"
+    )
     criterion_results: List[CriterionResult] = Field(
         default_factory=list, description="Per-criterion verdicts and marks"
     )

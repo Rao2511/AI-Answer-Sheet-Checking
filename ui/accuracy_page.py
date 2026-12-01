@@ -70,6 +70,21 @@ def render_accuracy_page():
     if "student_total_correlation" in o:
         st.caption(f"Correlation of student totals (AI vs teacher): **{o['student_total_correlation']}**")
 
+    # Calibration Readiness Scorecard
+    st.markdown("#### ✅ Calibration Readiness")
+    mae_ok = o["mean_abs_error"] <= 0.5
+    w1_ok = o["within_1_pct"] >= 90.0
+    corr = o.get("student_total_correlation")
+    corr_ok = (corr is None) or (corr >= 0.90)
+    r1, r2, r3 = st.columns(3)
+    r1.metric("Target MAE ≤ 0.50", f"{o['mean_abs_error']}", delta="PASS" if mae_ok else "Needs tuning",
+              delta_color="normal" if mae_ok else "inverse")
+    r2.metric("Target Within ±1 ≥ 90%", f"{o['within_1_pct']}%", delta="PASS" if w1_ok else "Needs tuning",
+              delta_color="normal" if w1_ok else "inverse")
+    r3.metric("Target Correlation ≥ 0.90", f"{corr if corr is not None else 'N/A (<3 students)'}",
+              delta=("PASS" if corr_ok else "Needs tuning") if corr is not None else None,
+              delta_color="normal" if corr_ok else "inverse")
+
     st.markdown("#### By question type")
     st.dataframe(pd.DataFrame(report["by_type"]).T, use_container_width=True)
     st.markdown("#### By question")

@@ -58,15 +58,14 @@ def transcribe_handwritten_sheet(
     model_name: Optional[str] = None,
     workspace_id: Optional[str] = None,
     provider: Optional[str] = None,
-    endpoint: Optional[str] = None,
 ) -> str:
     """
     Transcribes handwritten student answer sheets with specialized HTR prompting.
-    Reads cursive handwriting, equations, math derivations, and MCQ selections using Claude, Gemini, or Local Ollama.
+    Reads cursive handwriting, equations, math derivations, and MCQ selections using Claude or Gemini.
     """
-    import os
-    from core.ai_client import is_claude_key, is_local_provider, DEFAULT_OLLAMA_ENDPOINT, _safe_log
     import base64
+    import os
+    from core.ai_client import is_claude_key
 
     prompt = (
         "You are an expert Handwriting Recognition (HTR) and academic transcription specialist.\n"
@@ -78,46 +77,15 @@ def transcribe_handwritten_sheet(
         "4. For mathematical formulas, equations, or calculations, transcribe every intermediate step in clear notation or LaTeX.\n"
         "5. For Multiple Choice Questions (MCQ), record the letter chosen (A, B, C, D) or ticked option.\n"
         "6. If handwriting is cursive, slanted, or faint, use surrounding context and stroke geometry to transcribe accurately.\n"
-        "7. Note any crossed-out answers or rough work if relevant.\n\n"
+        "7. Note any crossed-out answers or rough work if relevant.\n"
+        "8. Privacy (DPDP): do NOT extract or output personal student names; write [REDACTED_NAME] if one appears.\n\n"
         "Format your output cleanly grouped by Question Number with full transcribed text under each."
     )
 
     enhanced_images = [enhance_handwriting_image(img) for img in page_images]
 
-    # 1. Local Offline (Ollama / Local ML)
-    if is_local_provider(provider, api_key):
-        import urllib.request
-        import json
-        clean_endpoint = (endpoint or DEFAULT_OLLAMA_ENDPOINT).rstrip("/")
-        ollama_model = model_name if model_name and not any(k in model_name for k in ["claude", "gemini"]) else "qwen2.5-vl:7b"
-        b64_imgs = [base64.b64encode(img).decode("utf-8") for img in enhanced_images]
-        payload = {
-            "model": ollama_model,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": prompt,
-                    "images": b64_imgs,
-                }
-            ],
-            "stream": False,
-            "options": {"temperature": 0.1},
-        }
-        try:
-            req = urllib.request.Request(
-                f"{clean_endpoint}/api/chat",
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=300) as resp:
-                res_data = json.loads(resp.read().decode("utf-8"))
-                return res_data.get("message", {}).get("content", "No transcription returned.")
-        except Exception as e:
-            return f"Local Ollama transcription error: {e}"
-
-    # 2. Anthropic Claude
-    elif is_claude_key(api_key, provider):
+    # 1. Anthropic Claude
+    if is_claude_key(api_key, provider):
         import anthropic
         resolved_ws = (workspace_id or "").strip() or os.getenv("ANTHROPIC_WORKSPACE_ID", "").strip()
         client_kwargs = {"api_key": api_key}

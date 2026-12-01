@@ -177,11 +177,15 @@ def render_student_reports_page():
 
         rubric_q = rubric_lookup.get(str(q.question_number))
         q_type = rubric_q.question_type.value.upper() if rubric_q else "SUBJECTIVE"
+        counted = getattr(q, "counted_in_total", True)
+        choice_tag = "" if counted else " — [Extra Choice: Excluded from Total]"
 
         with st.expander(
-            f"**Q{q.question_number}** [{q_type}] — **{q.marks_awarded:.1f} / {q.max_marks:.1f} Marks**  ({badge_icon})",
+            f"**Q{q.question_number}** [{q_type}] — **{q.marks_awarded:.1f} / {q.max_marks:.1f} Marks**  ({badge_icon}){choice_tag}",
             expanded=True
         ):
+            if not counted:
+                st.info("ℹ️ Extra optional question — graded for feedback, excluded from total under best-N choice rule.")
             # Metrics row
             qm1, qm2, qm3 = st.columns(3)
             qm1.metric("Score Awarded", f"{q.marks_awarded:.1f} / {q.max_marks:.1f}")

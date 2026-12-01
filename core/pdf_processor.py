@@ -15,11 +15,25 @@ def _get_document(pdf_path_or_bytes: Union[str, bytes]) -> fitz.Document:
         raise TypeError("pdf_path_or_bytes must be a string (path) or bytes.")
 
 
+def mask_top_header_band(image_bytes: bytes, fraction: float = 0.14) -> bytes:
+    """Covers the top header strip of page 1 so student names are not sent to cloud AI APIs (DPDP)."""
+    from PIL import Image, ImageDraw
+    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    w, h = img.size
+    band_h = max(1, int(h * fraction))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([0, 0, w, band_h], fill=(255, 255, 255))
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=95, optimize=True)
+    return out.getvalue()
+
+
 def render_pdf_pages(
     pdf_path_or_bytes: Union[str, bytes],
     dpi: int = 180,
     enhance_handwriting: bool = True,
     rotation_offset: int = 0,
+    mask_header_band: bool = False,
 ) -> List[PageData]:
     """
     Renders each PDF page to an optimized high-clarity JPEG image at the specified DPI,
@@ -30,6 +44,7 @@ def render_pdf_pages(
         dpi: Target DPI for rendering. Default is 180 (optimal balance between sharpness and speed).
         enhance_handwriting: Whether to run auto-contrast and stroke-sharpening for handwritten ink.
         rotation_offset: Additional rotation in degrees (0, 90, 180, 270) if scan is oriented sideways.
+        mask_header_band: If True, masks the top header strip of page 1 for DPDP name privacy.
 
     Returns:
         A list of PageData objects containing the enhanced JPEG bytes and metadata.
@@ -56,6 +71,9 @@ def render_pdf_pages(
             # Apply handwriting stroke darkening & contrast enhancement
             if enhance_handwriting:
                 image_bytes = enhance_handwriting_image(image_bytes)
+
+            if mask_header_band and page_num == 0:
+                image_bytes = mask_top_header_band(image_bytes)
 
             # Create PageData object (page_number is 1-indexed)
             rect = page.rect

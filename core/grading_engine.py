@@ -47,7 +47,7 @@ Instructions:
 6. MCQs: record the option(s) the student marked exactly as marked (e.g. "(b)"). If two options are marked, record both.
 7. Diagrams/graphs: set has_diagram=true and describe objectively what is drawn and labelled.
 8. box_2d: [ymin, xmin, ymax, xmax] of the segment on its page, normalised to 0–1000.
-9. If the sheet header shows the student's name or roll number, put it in student_name_or_id; otherwise null.
+9. Privacy (DPDP): do NOT extract or output personal student names. Replace any visible personal name in the text with [REDACTED_NAME]. Put only a numeric roll/seat ID in student_name_or_id if visible, otherwise null.
 """
 
 GRADING_SYSTEM_PROMPT = """You are an impartial examiner grading a student's answer sheet strictly against the official rubric.
@@ -182,6 +182,7 @@ def grade_transcription(
     ai_kwargs: dict,
     system_prompt: str,
     attach_images: bool,
+    gemini_cache_name: Optional[str] = None,
 ) -> GradingOutput:
     """Step 2: rubric-based criterion verdicts."""
     images = page_images if attach_images else []
@@ -195,12 +196,15 @@ def grade_transcription(
         images_note=images_note,
         question_numbers=", ".join(str(q.question_number) for q in rubric.questions),
     )
+    call_kwargs = dict(ai_kwargs)
+    if gemini_cache_name:
+        call_kwargs["gemini_cache_name"] = gemini_cache_name
     raw = generate_content_with_fallback(
         prompt=prompt,
         response_schema=GradingOutput,
         images=images,
         system_prompt=system_prompt,
-        **ai_kwargs,
+        **call_kwargs,
     )
     return GradingOutput.model_validate_json(raw)
 
@@ -213,12 +217,12 @@ def grade_student_exam(
     workspace_id: Optional[str] = None,
     exam_total_marks: Optional[float] = None,
     provider: Optional[str] = None,
-    endpoint: Optional[str] = None,
     pages_per_request: int = 4,
     attach_images_to_grading: bool = True,
     max_pages_with_images: int = 12,
     grading_passes: int = 1,
     progress: Optional[Callable[[str], None]] = None,
+    gemini_cache_name: Optional[str] = None,
 ) -> StudentGradingResult:
     """
     Grades one student's answer sheet with the two-step pipeline.
@@ -234,7 +238,6 @@ def grade_student_exam(
         preferred_model=model_name,
         provider=provider,
         workspace_id=workspace_id,
-        endpoint=endpoint,
     )
     say = progress or (lambda _m: None)
 
@@ -246,12 +249,18 @@ def grade_student_exam(
         attach = attach_images_to_grading and len(page_images) <= max_pages_with_images
 
         say("Grading against rubric…")
-        out1 = grade_transcription(rubric, segments, page_images, ai_kwargs, system_prompt, attach)
+        out1 = grade_transcription(
+            rubric, segments, page_images, ai_kwargs, system_prompt, attach,
+            gemini_cache_name=gemini_cache_name,
+        )
         result = build_student_result(rubric, out1, segments, exam_total_marks)
 
         if grading_passes >= 2:
             say("Second grading pass (consistency check)…")
-            out2 = grade_transcription(rubric, segments, page_images, ai_kwargs, system_prompt, attach)
+            out2 = grade_transcription(
+                rubric, segments, page_images, ai_kwargs, system_prompt, attach,
+                gemini_cache_name=gemini_cache_name,
+            )
             result2 = build_student_result(rubric, out2, segments, exam_total_marks)
             result = apply_second_pass(result, result2)
 

@@ -98,23 +98,46 @@ def _get_setting(name: str) -> str:
     return val or ""
 
 
+def _sso_configured() -> bool:
+    try:
+        return bool(hasattr(st, "login") and hasattr(st, "secrets") and st.secrets.get("auth"))
+    except Exception:
+        return False
+
+
 def require_login() -> bool:
     """
-    Simple password gate. Set APP_PASSWORD (env var or .streamlit/secrets.toml).
-    Student answer sheets and marks are personal data — never deploy publicly without it.
-    Set ALLOW_NO_PASSWORD=1 only for local development.
+    Authentication gate:
+    1. If `[auth]` OIDC / University SSO is configured in `.streamlit/secrets.toml`, uses `st.login()`.
+    2. Otherwise enforces `APP_PASSWORD` (env var or `.streamlit/secrets.toml`).
+    3. Set `ALLOW_NO_PASSWORD=1` only for local development.
     """
+    if _sso_configured():
+        if getattr(st.user, "is_logged_in", False):
+            st.session_state["auth_mode"] = "sso"
+            st.session_state["authenticated_user"] = (
+                getattr(st.user, "name", None) or getattr(st.user, "email", None) or "Faculty"
+            )
+            return True
+        st.title("🎓 Faculty Sign In (University SSO)")
+        st.markdown("Sign in with your institutional account to access exam grading and student records.")
+        if st.button("🔐 Sign in with SSO", type="primary"):
+            st.login()
+        return False
+
     expected = _get_setting("APP_PASSWORD")
     if not expected:
         if _get_setting("ALLOW_NO_PASSWORD") == "1":
+            st.session_state["auth_mode"] = "local_dev"
             st.sidebar.warning("🔓 Running without a password (ALLOW_NO_PASSWORD=1). Local use only.")
             return True
         st.error(
             "🔒 APP_PASSWORD is not configured. Set it as an environment variable or in "
-            "`.streamlit/secrets.toml` before using the grader (or set ALLOW_NO_PASSWORD=1 for local development)."
+            "`.streamlit/secrets.toml` (or configure `[auth]` SSO), or set `ALLOW_NO_PASSWORD=1` for local development."
         )
         return False
     if st.session_state.get("authenticated"):
+        st.session_state["auth_mode"] = "password"
         return True
     st.title("🔒 Faculty Login")
     pwd = st.text_input("Password", type="password")

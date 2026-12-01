@@ -140,6 +140,16 @@ def rubric_warnings(rubric: ExamRubric) -> List[str]:
                     f"Q{q.question_number}: criteria add up to {crit_sum:g} but max marks is {float(q.max_marks):g}. "
                     "Marks will be capped at max marks."
                 )
+    for rule in getattr(rubric, "choice_rules", None) or []:
+        matched = [qn for qn in rule.question_numbers if normalize_question_number(qn) in seen]
+        missing = [qn for qn in rule.question_numbers if normalize_question_number(qn) not in seen]
+        if missing:
+            warnings.append(f"Choice rule '{rule.group_name}' references unknown question(s): {missing}.")
+        if rule.required_count > len(matched):
+            warnings.append(
+                f"Choice rule '{rule.group_name}' requires {rule.required_count} question(s) "
+                f"but only {len(matched)} valid question(s) are listed."
+            )
     return warnings
 
 
@@ -299,13 +309,91 @@ def match_assessments(
     return result
 
 
+def apply_choice_rules(
+    rubric: ExamRubric,
+    graded: List[GradedQuestion],
+) -> List[str]:
+    """
+    Applies optional/choice rules ('best N of M') by marking excess attempts as
+    counted_in_total=False. Returns informational warnings for any excluded attempts.
+    """
+    for g in graded:
+        g.counted_in_total = True
+
+    rules = getattr(rubric, "choice_rules", None) or []
+    if not rules:
+        return []
+
+    norm_to_indices: Dict[str, List[int]] = {}
+    for idx, g in enumerate(graded):
+        norm_to_indices.setdefault(normalize_question_number(g.question_number), []).append(idx)
+
+    notes: List[str] = []
+    for rule in rules:
+        group_indices: List[int] = []
+        seen_idx = set()
+        for qn in rule.question_numbers:
+            for idx in norm_to_indices.get(normalize_question_number(qn), []):
+                if idx not in seen_idx:
+                    seen_idx.add(idx)
+                    group_indices.append(idx)
+
+        if not group_indices:
+            continue
+
+        # Best N: highest marks first, then attempted, then rubric order
+        ranked = sorted(
+            group_indices,
+            key=lambda i: (-float(graded[i].marks_awarded), -int(bool(graded[i].attempted)), i),
+        )
+        keep_n = max(1, int(rule.required_count))
+        excluded = [graded[i] for i in ranked[keep_n:]]
+        excluded_attempted = []
+        for g in excluded:
+            g.counted_in_total = False
+            if g.attempted or g.marks_awarded > 0:
+                excluded_attempted.append(f"Q{g.question_number} ({g.marks_awarded:g}/{g.max_marks:g})")
+
+        if excluded_attempted:
+            kept = [f"Q{graded[i].question_number}" for i in ranked[:keep_n]]
+            notes.append(
+                f"{rule.group_name} (best {keep_n}): counted {', '.join(kept)}; "
+                f"excluded extra attempt(s): {', '.join(excluded_attempted)}."
+            )
+    return notes
+
+
+def _effective_rubric_max(rubric: ExamRubric) -> float:
+    rules = getattr(rubric, "choice_rules", None) or []
+    if not rules:
+        return sum(float(q.max_marks) for q in rubric.questions)
+    in_any_group = set()
+    choice_max = 0.0
+    q_by_norm = {normalize_question_number(q.question_number): float(q.max_marks) for q in rubric.questions}
+    for rule in rules:
+        group_marks = []
+        for qn in rule.question_numbers:
+            k = normalize_question_number(qn)
+            if k in q_by_norm and k not in in_any_group:
+                in_any_group.add(k)
+                group_marks.append(q_by_norm[k])
+        group_marks.sort(reverse=True)
+        choice_max += sum(group_marks[: max(1, int(rule.required_count))])
+    mandatory_max = sum(
+        float(q.max_marks)
+        for q in rubric.questions
+        if normalize_question_number(q.question_number) not in in_any_group
+    )
+    return mandatory_max + choice_max
+
+
 def build_student_result(
     rubric: ExamRubric,
     output: GradingOutput,
     segments: List[Dict],
     exam_total_marks: Optional[float] = None,
 ) -> StudentGradingResult:
-    """Scores every rubric question (unanswered ones get 0) and totals them."""
+    """Scores every rubric question (unanswered ones get 0), applies choice rules, and totals them."""
     segments_by_id = {s["id"]: s for s in segments}
     matched = match_assessments(rubric, output)
     graded = [
@@ -313,16 +401,17 @@ def build_student_result(
         for q in rubric.questions
     ]
 
-    awarded = _round_marks(sum(g.marks_awarded for g in graded))
-    questions_sum = sum(float(q.max_marks) for q in rubric.questions)
+    choice_notes = apply_choice_rules(rubric, graded)
+    awarded = _round_marks(sum(g.marks_awarded for g in graded if g.counted_in_total))
+
     if exam_total_marks and float(exam_total_marks) > 0:
         total_max = float(exam_total_marks)
     elif rubric.total_marks and float(rubric.total_marks) > 0:
         total_max = float(rubric.total_marks)
     else:
-        total_max = questions_sum
+        total_max = _effective_rubric_max(rubric)
 
-    warnings = []
+    warnings = list(choice_notes)
     if awarded > total_max + 1e-6:
         warnings.append(
             f"Raw total {awarded:g} exceeds the exam total {total_max:g} (choice questions?). "

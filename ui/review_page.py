@@ -10,8 +10,14 @@ import streamlit as st
 from core.database import get_review_log, update_question_override
 
 
-def _recompute(student):
-    student.total_marks_awarded = round(sum(x.marks_awarded for x in student.results), 2)
+def _recompute(session, student):
+    if getattr(session, "exam_rubric", None) and getattr(session.exam_rubric, "choice_rules", None):
+        from core.scoring import apply_choice_rules
+        apply_choice_rules(session.exam_rubric, student.results)
+    raw_awarded = round(sum(x.marks_awarded for x in student.results if getattr(x, "counted_in_total", True)), 2)
+    if student.total_max_marks > 0:
+        raw_awarded = min(raw_awarded, float(student.total_max_marks))
+    student.total_marks_awarded = raw_awarded
     student.compute_percentage()
 
 
@@ -33,7 +39,7 @@ def _apply_review(session, student, q, new_score, reviewer, note, action):
     q.reviewed_by = reviewer
     q.review_note = note or None
     q.confidence_score = 1.0
-    _recompute(student)
+    _recompute(session, student)
     session.students_needing_review = sum(1 for r in session.student_results if r.has_flags())
 
 
@@ -46,9 +52,10 @@ def render_review_page():
         st.warning("No grading results found. Please run grading first.")
         return
 
+    default_reviewer = st.session_state.get("reviewer_name") or st.session_state.get("authenticated_user") or ""
     reviewer = st.text_input(
         "Reviewer name (required — recorded in the audit log)",
-        value=st.session_state.get("reviewer_name", ""),
+        value=default_reviewer,
         key="reviewer_name_input",
     ).strip()
     st.session_state["reviewer_name"] = reviewer

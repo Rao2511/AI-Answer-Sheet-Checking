@@ -293,7 +293,7 @@ def render_sidebar():
             _status_item("Grading Status", f"{session.total_students} completed", True)
         else:
             _status_item("Grading Status", "Not started", False)
-        _status_item("SQLite DB", f"{db_stats['total_sessions']} exams saved", True)
+        _status_item(f"{db_stats['backend']} DB", f"{db_stats['total_sessions']} exams saved", True)
 
         active_sid = st.session_state.get("session_id", "default")
         st.markdown(
@@ -301,6 +301,17 @@ def render_sidebar():
             f"Active Session: <code style='color:#eb1c24; font-weight:700;'>{active_sid[:8]}</code></div>",
             unsafe_allow_html=True,
         )
+
+        auth_mode = st.session_state.get("auth_mode")
+        if auth_mode == "sso":
+            user_label = st.session_state.get("authenticated_user", "Faculty")
+            st.caption(f"👤 Signed in: **{user_label}**")
+            if st.button("🚪 Log out", key="btn_sso_logout", use_container_width=True):
+                st.logout()
+        elif auth_mode == "password" and st.session_state.get("authenticated"):
+            if st.button("🚪 Log out", key="btn_pwd_logout", use_container_width=True):
+                st.session_state["authenticated"] = False
+                st.rerun()
 
         st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
 

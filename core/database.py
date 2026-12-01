@@ -1,63 +1,148 @@
 """
-SQLite Database Layer for upGrad School of Technology Answer Sheet Grader.
+Database Layer for upGrad School of Technology Answer Sheet Grader.
+
+Supports:
+- Local SQLite (`data/grader.db`, default for local runs / persistent volumes)
+- PostgreSQL (`DATABASE_URL` env var or `.streamlit/secrets.toml`, recommended for cloud deployments)
+
 Persists:
-- Exam sessions & metadata
-- Uploaded files (Answer Sheet PDFs, Question Paper, Rubric documents) as binary BLOBs
-- AI-parsed rubrics and question paper text
-- Student evaluation results, question-wise scores, transcriptions, and feedback
+- Exam sessions & metadata (`exam_sessions`)
+- Uploaded files as binary BLOB/BYTEA (`uploaded_files`)
+- Student evaluation results (`student_evaluations`)
+- Manual review audit trail (`review_log`)
+- Overnight batch API jobs (`batch_jobs`)
 """
-import io
-import os
-import json
-import sqlite3
+from contextlib import contextmanager
 import datetime
-from typing import List, Optional, Tuple, Dict, Any
+import io
+import json
+import os
+import sqlite3
+from typing import Any, Dict, List, Optional
 
-from core.models import ExamRubric, GradingSession, StudentGradingResult, GradedQuestion
+from core.models import ExamRubric, GradedQuestion, GradingSession, StudentGradingResult
 
 
-# ─── Database Path Configuration ─────────────────────────────────────────────
+# ─── Database Path & Backend Configuration ───────────────────────────────────
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 DB_PATH = os.path.join(DATA_DIR, "grader.db")
 
+_DB_INITIALIZED_KEY: Optional[str] = None
+
+
+def _get_database_url() -> str:
+    url = os.getenv("DATABASE_URL", "").strip()
+    if not url:
+        try:
+            import streamlit as st
+            if hasattr(st, "secrets"):
+                url = str(st.secrets.get("DATABASE_URL", "") or "").strip()
+        except Exception:
+            url = ""
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    return url
+
+
+def is_postgres() -> bool:
+    return bool(_get_database_url())
+
+
+def get_database_backend() -> str:
+    return "PostgreSQL" if is_postgres() else "SQLite"
+
 
 def _ensure_data_dir():
-    """Creates the data directory if it does not already exist."""
     if not os.path.exists(DATA_DIR):
         os.makedirs(DATA_DIR, exist_ok=True)
 
 
-def get_connection() -> sqlite3.Connection:
-    """Returns a connection to the SQLite database with WAL mode enabled."""
-    _ensure_data_dir()
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL;")
-    conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
+def _adapt_sql(sql: str, pg: bool) -> str:
+    return sql.replace("?", "%s") if pg else sql
 
 
-_DB_INITIALIZED = False
+@contextmanager
+def get_connection():
+    """Yields `(conn, is_pg)` and closes cleanly on exit."""
+    pg_url = _get_database_url()
+    if pg_url:
+        try:
+            import psycopg2
+            import psycopg2.extras
+        except ImportError as e:
+            raise RuntimeError(
+                "DATABASE_URL is configured for PostgreSQL, but `psycopg2-binary` is not installed. "
+                "Run `pip install psycopg2-binary`."
+            ) from e
+        conn = psycopg2.connect(pg_url, cursor_factory=psycopg2.extras.RealDictCursor)
+        try:
+            yield conn, True
+        finally:
+            conn.close()
+    else:
+        _ensure_data_dir()
+        conn = sqlite3.connect(DB_PATH)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        try:
+            yield conn, False
+        finally:
+            conn.close()
+
+
+def _exec(cursor, sql: str, params: tuple = (), pg: bool = False):
+    return cursor.execute(_adapt_sql(sql, pg), params)
+
+
+def _ensure_parent_session(cursor, session_id: str, pg: bool):
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    if pg:
+        _exec(
+            cursor,
+            """
+            INSERT INTO exam_sessions (session_id, exam_title, total_marks, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session_id) DO NOTHING;
+            """,
+            (session_id, "Examination", 100.0, "uploaded", now, now),
+            pg=True,
+        )
+    else:
+        _exec(
+            cursor,
+            """
+            INSERT OR IGNORE INTO exam_sessions (session_id, exam_title, total_marks, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?);
+            """,
+            (session_id, "Examination", 100.0, "uploaded", now, now),
+            pg=False,
+        )
 
 
 def init_db():
-    """Initializes the database schema, indexes and migrations (once per process)."""
-    global _DB_INITIALIZED
-    if _DB_INITIALIZED and os.path.exists(DB_PATH):
+    """Initializes schema, indexes, and lightweight migrations (SQLite or PostgreSQL)."""
+    global _DB_INITIALIZED_KEY
+    pg_url = _get_database_url()
+    backend_key = f"pg:{pg_url}" if pg_url else f"sqlite:{DB_PATH}"
+    if _DB_INITIALIZED_KEY == backend_key and (pg_url or os.path.exists(DB_PATH)):
         return
-    _DB_INITIALIZED = True
-    with get_connection() as conn:
-        cursor = conn.cursor()
+    _DB_INITIALIZED_KEY = backend_key
 
-        # 1. Exam sessions
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        pk_auto = "SERIAL PRIMARY KEY" if pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        blob_t = "BYTEA" if pg else "BLOB"
+        real_t = "DOUBLE PRECISION" if pg else "REAL"
+
         cursor.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS exam_sessions (
                 session_id TEXT PRIMARY KEY,
                 exam_title TEXT NOT NULL,
                 subject TEXT,
-                total_marks REAL DEFAULT 100.0,
+                total_marks {real_t} DEFAULT 100.0,
                 instructions TEXT,
                 question_paper_filename TEXT,
                 question_paper_text TEXT,
@@ -70,34 +155,37 @@ def init_db():
             """
         )
 
-        # 2. Uploaded documents (BLOB storage so documents survive restarts)
         cursor.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS uploaded_files (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk_auto},
                 session_id TEXT NOT NULL,
                 file_type TEXT NOT NULL,
                 filename TEXT NOT NULL,
                 file_size INTEGER NOT NULL,
-                file_data BLOB NOT NULL,
+                file_data {blob_t} NOT NULL,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (session_id) REFERENCES exam_sessions(session_id) ON DELETE CASCADE
             );
             """
         )
 
-        # 3. Student grading evaluations
         cursor.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS student_evaluations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk_auto},
                 session_id TEXT NOT NULL,
                 student_name_or_id TEXT NOT NULL,
-                total_marks_awarded REAL NOT NULL,
-                total_max_marks REAL NOT NULL,
-                percentage REAL NOT NULL,
+                total_marks_awarded {real_t} NOT NULL,
+                total_max_marks {real_t} NOT NULL,
+                percentage {real_t} NOT NULL,
                 needs_review INTEGER NOT NULL DEFAULT 0,
                 results_json TEXT NOT NULL,
+                model_used TEXT,
+                prompt_version TEXT,
+                source_filename TEXT,
+                detected_student_name TEXT,
+                warnings_json TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY (session_id) REFERENCES exam_sessions(session_id) ON DELETE CASCADE,
@@ -106,17 +194,16 @@ def init_db():
             """
         )
 
-        # 4. Audit trail of every manual review / override
         cursor.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS review_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk_auto},
                 session_id TEXT NOT NULL,
                 student_name_or_id TEXT NOT NULL,
                 question_number TEXT NOT NULL,
-                ai_marks REAL,
-                old_marks REAL,
-                new_marks REAL NOT NULL,
+                ai_marks {real_t},
+                old_marks {real_t},
+                new_marks {real_t} NOT NULL,
                 reviewed_by TEXT NOT NULL,
                 note TEXT,
                 action TEXT NOT NULL DEFAULT 'override',
@@ -125,8 +212,31 @@ def init_db():
             """
         )
 
-        # Lightweight migrations for databases created by older versions
-        existing_cols = {r[1] for r in cursor.execute("PRAGMA table_info(student_evaluations)").fetchall()}
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS batch_jobs (
+                batch_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model_name TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                status TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+
+        # Lightweight migrations for older SQLite/Postgres databases
+        if pg:
+            cursor.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = 'student_evaluations';"
+            )
+            existing_cols = {r["column_name"] for r in cursor.fetchall()}
+        else:
+            existing_cols = {r[1] for r in cursor.execute("PRAGMA table_info(student_evaluations)").fetchall()}
+
         for col, ddl in [
             ("model_used", "TEXT"),
             ("prompt_version", "TEXT"),
@@ -137,11 +247,11 @@ def init_db():
             if col not in existing_cols:
                 cursor.execute(f"ALTER TABLE student_evaluations ADD COLUMN {col} {ddl};")
 
-        # Indexes for fast search & retrieval
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_session ON uploaded_files(session_id);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_evals_session ON student_evaluations(session_id);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_sessions_created ON exam_sessions(created_at DESC);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_review_log_session ON review_log(session_id);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_batch_jobs_session ON batch_jobs(session_id);")
         conn.commit()
 
 
@@ -149,14 +259,14 @@ def init_db():
 
 class StoredFile:
     """
-    A file-like object returned from the database that mimics Streamlit's UploadedFile.
-    Allows components expecting an UploadedFile (.getvalue(), .name, .size, .read()) to work seamlessly.
+    Mimics Streamlit's UploadedFile (.getvalue(), .name, .size, .read())
+    for files loaded back from SQLite or PostgreSQL.
     """
     def __init__(self, name: str, data: bytes):
         self.name = name
-        self.size = len(data)
-        self._data = data
-        self._io = io.BytesIO(data)
+        self._data = bytes(data) if not isinstance(data, bytes) else data
+        self.size = len(self._data)
+        self._io = io.BytesIO(self._data)
 
     def getvalue(self) -> bytes:
         return self._data
@@ -182,16 +292,15 @@ def save_or_update_session(
     rubric_filename: Optional[str] = None,
     status: str = "uploaded",
 ) -> str:
-    """
-    Inserts or updates an exam session record in the database.
-    """
+    """Inserts or updates an exam session record."""
     init_db()
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     rubric_json = rubric.model_dump_json() if rubric else None
 
-    with get_connection() as conn:
+    with get_connection() as (conn, pg):
         cursor = conn.cursor()
-        cursor.execute(
+        _exec(
+            cursor,
             """
             INSERT INTO exam_sessions (
                 session_id, exam_title, subject, total_marks, instructions,
@@ -224,35 +333,51 @@ def save_or_update_session(
                 now,
                 now,
             ),
+            pg=pg,
         )
         conn.commit()
     return session_id
 
 
 def save_file(session_id: str, file_type: str, filename: str, file_bytes: bytes) -> int:
-    """
-    Saves an uploaded file (answer sheet, question paper, or rubric) to the database.
-    Replaces existing file of the same type and name within the session.
-    """
+    """Saves an uploaded file (answer sheet, question paper, or rubric) to the database."""
     init_db()
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-    with get_connection() as conn:
+    with get_connection() as (conn, pg):
         cursor = conn.cursor()
-        # Delete existing duplicate if present
-        cursor.execute(
+        _ensure_parent_session(cursor, session_id, pg)
+        _exec(
+            cursor,
             "DELETE FROM uploaded_files WHERE session_id = ? AND file_type = ? AND filename = ?",
             (session_id, file_type, filename),
+            pg=pg,
         )
-        cursor.execute(
-            """
-            INSERT INTO uploaded_files (session_id, file_type, filename, file_size, file_data, created_at)
-            VALUES (?, ?, ?, ?, ?, ?);
-            """,
-            (session_id, file_type, filename, len(file_bytes), file_bytes, now),
-        )
+        if pg:
+            import psycopg2
+            _exec(
+                cursor,
+                """
+                INSERT INTO uploaded_files (session_id, file_type, filename, file_size, file_data, created_at)
+                VALUES (?, ?, ?, ?, ?, ?) RETURNING id;
+                """,
+                (session_id, file_type, filename, len(file_bytes), psycopg2.Binary(file_bytes), now),
+                pg=True,
+            )
+            row_id = cursor.fetchone()["id"]
+        else:
+            _exec(
+                cursor,
+                """
+                INSERT INTO uploaded_files (session_id, file_type, filename, file_size, file_data, created_at)
+                VALUES (?, ?, ?, ?, ?, ?);
+                """,
+                (session_id, file_type, filename, len(file_bytes), file_bytes, now),
+                pg=False,
+            )
+            row_id = cursor.lastrowid
         conn.commit()
-        return cursor.lastrowid
+        return row_id
 
 
 def save_uploaded_batch(
@@ -261,49 +386,44 @@ def save_uploaded_batch(
     question_paper_file: Optional[Any] = None,
     rubric_file: Optional[Any] = None,
 ):
-    """
-    Convenience method to save all uploaded files for an exam session at once.
-    """
+    """Convenience method to save all uploaded files for an exam session at once."""
     init_db()
     if answer_sheets:
         for pdf in answer_sheets:
             try:
-                data = pdf.getvalue()
-                save_file(session_id, "answer_sheet", pdf.name, data)
+                save_file(session_id, "answer_sheet", pdf.name, pdf.getvalue())
             except Exception:
                 pass
-
     if question_paper_file:
         try:
-            data = question_paper_file.getvalue()
-            save_file(session_id, "question_paper", question_paper_file.name, data)
+            save_file(session_id, "question_paper", question_paper_file.name, question_paper_file.getvalue())
         except Exception:
             pass
-
     if rubric_file:
         try:
-            data = rubric_file.getvalue()
-            save_file(session_id, "rubric", rubric_file.name, data)
+            save_file(session_id, "rubric", rubric_file.name, rubric_file.getvalue())
         except Exception:
             pass
 
 
 def get_files_for_session(session_id: str, file_type: Optional[str] = None) -> List[StoredFile]:
-    """
-    Retrieves stored files for a session as StoredFile objects.
-    """
+    """Retrieves stored files for a session as StoredFile objects."""
     init_db()
-    with get_connection() as conn:
+    with get_connection() as (conn, pg):
         cursor = conn.cursor()
         if file_type:
-            cursor.execute(
+            _exec(
+                cursor,
                 "SELECT filename, file_data FROM uploaded_files WHERE session_id = ? AND file_type = ? ORDER BY id ASC",
                 (session_id, file_type),
+                pg=pg,
             )
         else:
-            cursor.execute(
+            _exec(
+                cursor,
                 "SELECT filename, file_data FROM uploaded_files WHERE session_id = ? ORDER BY id ASC",
                 (session_id,),
+                pg=pg,
             )
         rows = cursor.fetchall()
         return [StoredFile(row["filename"], row["file_data"]) for row in rows]
@@ -312,18 +432,18 @@ def get_files_for_session(session_id: str, file_type: Optional[str] = None) -> L
 # ─── Grading Results Persistence ─────────────────────────────────────────────
 
 def save_student_evaluation(session_id: str, result: StudentGradingResult):
-    """
-    Saves or updates a single student's evaluation in the database.
-    """
+    """Saves or updates a single student's evaluation in the database."""
     init_db()
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     student_name = result.student_name_or_id or "Unknown Student"
     needs_review = 1 if result.has_flags() else 0
     results_json = json.dumps([q.model_dump() for q in result.results])
 
-    with get_connection() as conn:
+    with get_connection() as (conn, pg):
         cursor = conn.cursor()
-        cursor.execute(
+        _ensure_parent_session(cursor, session_id, pg)
+        _exec(
+            cursor,
             """
             INSERT INTO student_evaluations (
                 session_id, student_name_or_id, total_marks_awarded, total_max_marks,
@@ -359,21 +479,21 @@ def save_student_evaluation(session_id: str, result: StudentGradingResult):
                 now,
                 now,
             ),
+            pg=pg,
         )
         conn.commit()
 
 
 def save_entire_grading_session(session: GradingSession):
-    """
-    Saves all student evaluations and updates the exam session status to 'graded'.
-    """
+    """Saves all student evaluations and updates the exam session status to 'graded'."""
     init_db()
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-    # Update session status
-    with get_connection() as conn:
+    with get_connection() as (conn, pg):
         cursor = conn.cursor()
-        cursor.execute(
+        _ensure_parent_session(cursor, session.session_id, pg)
+        _exec(
+            cursor,
             """
             UPDATE exam_sessions SET
                 status = 'graded',
@@ -382,17 +502,17 @@ def save_entire_grading_session(session: GradingSession):
             WHERE session_id = ?;
             """,
             (session.exam_rubric.total_marks, now, session.session_id),
+            pg=pg,
         )
         conn.commit()
 
-    # Save each student
     for result in session.student_results:
         save_student_evaluation(session.session_id, result)
 
 
 def update_question_override(
     session_id: str,
-    student_name_or_id: str,
+    student_name_or_id: Optional[str],
     question_number: str,
     new_marks: float,
     reviewed_by: str = "unknown",
@@ -401,20 +521,33 @@ def update_question_override(
     confidence: float = 1.0,
 ):
     """
-    Records a manual review of one question. The original AI marks are preserved in
-    `ai_marks`, and every change is written to the review_log audit table.
+    Records a manual review of one question, re-applies any choice rules,
+    preserves `ai_marks`, and writes to `review_log`.
     """
     init_db()
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    with get_connection() as conn:
+    resolved_student = student_name_or_id or "Unknown Student"
+
+    with get_connection() as (conn, pg):
         cursor = conn.cursor()
-        cursor.execute(
+        _exec(
+            cursor,
             "SELECT results_json, total_max_marks FROM student_evaluations WHERE session_id = ? AND student_name_or_id = ?",
-            (session_id, student_name_or_id),
+            (session_id, resolved_student),
+            pg=pg,
         )
         row = cursor.fetchone()
         if not row:
             return
+
+        _exec(cursor, "SELECT rubric_json FROM exam_sessions WHERE session_id = ?", (session_id,), pg=pg)
+        srow = cursor.fetchone()
+        rubric = None
+        if srow and srow["rubric_json"]:
+            try:
+                rubric = ExamRubric.model_validate_json(srow["rubric_json"])
+            except Exception:
+                rubric = None
 
         questions = [GradedQuestion.model_validate(q) for q in json.loads(row["results_json"])]
         total_max = row["total_max_marks"]
@@ -423,14 +556,18 @@ def update_question_override(
             if str(q.question_number) == str(question_number):
                 if q.ai_marks is None:
                     q.ai_marks = q.marks_awarded
-                cursor.execute(
+                _exec(
+                    cursor,
                     """
                     INSERT INTO review_log (session_id, student_name_or_id, question_number, ai_marks,
                                             old_marks, new_marks, reviewed_by, note, action, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
-                    (session_id, student_name_or_id, str(question_number), q.ai_marks,
-                     q.marks_awarded, float(new_marks), reviewed_by, note, action, now),
+                    (
+                        session_id, resolved_student, str(question_number), q.ai_marks,
+                        q.marks_awarded, float(new_marks), reviewed_by, note, action, now,
+                    ),
+                    pg=pg,
                 )
                 q.marks_awarded = float(new_marks)
                 q.is_correct = abs(q.marks_awarded - q.max_marks) < 0.01 and q.max_marks > 0
@@ -440,11 +577,18 @@ def update_question_override(
                 q.review_note = note
                 q.confidence_score = confidence
 
-        total_awarded = round(sum(q.marks_awarded for q in questions), 2)
+        if rubric and getattr(rubric, "choice_rules", None):
+            from core.scoring import apply_choice_rules
+            apply_choice_rules(rubric, questions)
+
+        total_awarded = round(sum(q.marks_awarded for q in questions if getattr(q, "counted_in_total", True)), 2)
+        if total_max > 0:
+            total_awarded = min(total_awarded, float(total_max))
         pct = round((total_awarded / total_max * 100), 1) if total_max > 0 else 0.0
         flags = any(q.needs_review() for q in questions)
 
-        cursor.execute(
+        _exec(
+            cursor,
             """
             UPDATE student_evaluations SET
                 results_json = ?,
@@ -461,8 +605,9 @@ def update_question_override(
                 1 if flags else 0,
                 now,
                 session_id,
-                student_name_or_id,
+                resolved_student,
             ),
+            pg=pg,
         )
         conn.commit()
 
@@ -470,25 +615,86 @@ def update_question_override(
 def get_review_log(session_id: str) -> List[Dict[str, Any]]:
     """Returns the audit trail of manual reviews for a session (newest first)."""
     init_db()
-    with get_connection() as conn:
-        rows = conn.execute(
-            "SELECT * FROM review_log WHERE session_id = ? ORDER BY id DESC", (session_id,)
-        ).fetchall()
-        return [dict(r) for r in rows]
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(
+            cursor,
+            "SELECT * FROM review_log WHERE session_id = ? ORDER BY id DESC",
+            (session_id,),
+            pg=pg,
+        )
+        return [dict(r) for r in cursor.fetchall()]
+
+
+# ─── Batch Job Persistence (Overnight Batch API) ─────────────────────────────
+
+def save_batch_job(
+    batch_id: str,
+    session_id: str,
+    provider: str,
+    model_name: str,
+    stage: str,
+    status: str,
+    metadata: Dict[str, Any],
+) -> None:
+    init_db()
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    meta_json = json.dumps(metadata)
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(
+            cursor,
+            """
+            INSERT INTO batch_jobs (
+                batch_id, session_id, provider, model_name, stage, status, metadata_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(batch_id) DO UPDATE SET
+                stage = excluded.stage,
+                status = excluded.status,
+                metadata_json = excluded.metadata_json,
+                updated_at = excluded.updated_at;
+            """,
+            (batch_id, session_id, provider, model_name, stage, status, meta_json, now, now),
+            pg=pg,
+        )
+        conn.commit()
+
+
+def list_batch_jobs(session_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    init_db()
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        if session_id:
+            _exec(
+                cursor,
+                "SELECT * FROM batch_jobs WHERE session_id = ? ORDER BY updated_at DESC",
+                (session_id,),
+                pg=pg,
+            )
+        else:
+            _exec(cursor, "SELECT * FROM batch_jobs ORDER BY updated_at DESC", (), pg=pg)
+        out = []
+        for r in cursor.fetchall():
+            d = dict(r)
+            try:
+                d["metadata"] = json.loads(d.get("metadata_json") or "{}")
+            except Exception:
+                d["metadata"] = {}
+            out.append(d)
+        return out
 
 
 # ─── Load & List Sessions ───────────────────────────────────────────────────
 
 def list_all_sessions() -> List[Dict[str, Any]]:
-    """
-    Lists all saved exam sessions ordered by latest first, including student counts and averages.
-    """
+    """Lists all saved exam sessions ordered by latest first."""
     init_db()
-    with get_connection() as conn:
+    with get_connection() as (conn, pg):
         cursor = conn.cursor()
-        cursor.execute(
+        _exec(
+            cursor,
             """
-            SELECT 
+            SELECT
                 s.session_id,
                 s.exam_title,
                 s.subject,
@@ -504,9 +710,11 @@ def list_all_sessions() -> List[Dict[str, Any]]:
                 (SELECT COUNT(*) FROM uploaded_files f WHERE f.session_id = s.session_id AND f.file_type = 'answer_sheet') AS answer_sheet_count
             FROM exam_sessions s
             LEFT JOIN student_evaluations e ON s.session_id = e.session_id
-            GROUP BY s.session_id
+            GROUP BY s.session_id, s.exam_title, s.subject, s.total_marks, s.status, s.created_at, s.updated_at, s.question_paper_filename, s.rubric_filename
             ORDER BY s.updated_at DESC;
-            """
+            """,
+            (),
+            pg=pg,
         )
         rows = cursor.fetchall()
         sessions = []
@@ -530,21 +738,15 @@ def list_all_sessions() -> List[Dict[str, Any]]:
 
 
 def load_full_session(session_id: str) -> Optional[Dict[str, Any]]:
-    """
-    Loads all data for a specific session:
-    - Session metadata & ExamRubric
-    - GradingSession object (with all student results)
-    - Uploaded files (StoredFile objects)
-    """
+    """Loads session metadata, ExamRubric, GradingSession, and uploaded files."""
     init_db()
-    with get_connection() as conn:
+    with get_connection() as (conn, pg):
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM exam_sessions WHERE session_id = ?", (session_id,))
+        _exec(cursor, "SELECT * FROM exam_sessions WHERE session_id = ?", (session_id,), pg=pg)
         session_row = cursor.fetchone()
         if not session_row:
             return None
 
-        # Reconstruct ExamRubric
         rubric = None
         if session_row["rubric_json"]:
             try:
@@ -562,10 +764,11 @@ def load_full_session(session_id: str) -> Optional[Dict[str, Any]]:
                 question_paper_text=session_row["question_paper_text"],
             )
 
-        # Retrieve student evaluations
-        cursor.execute(
+        _exec(
+            cursor,
             "SELECT * FROM student_evaluations WHERE session_id = ? ORDER BY student_name_or_id ASC",
             (session_id,),
+            pg=pg,
         )
         eval_rows = cursor.fetchall()
         student_results: List[StudentGradingResult] = []
@@ -574,7 +777,7 @@ def load_full_session(session_id: str) -> Optional[Dict[str, Any]]:
             try:
                 raw_qs = json.loads(row["results_json"])
                 questions = [GradedQuestion.model_validate(q) for q in raw_qs]
-                keys = row.keys()
+                keys = list(row.keys())
                 warnings = []
                 if "warnings_json" in keys and row["warnings_json"]:
                     try:
@@ -595,11 +798,9 @@ def load_full_session(session_id: str) -> Optional[Dict[str, Any]]:
                 )
                 student_results.append(res)
             except Exception as e:
-                # Never drop a student silently: surface it in the logs.
                 import sys
                 sys.stderr.write(f"[DATABASE] Could not load result for '{row['student_name_or_id']}': {e}\n")
 
-        # Construct GradingSession
         grading_session = GradingSession(
             session_id=session_id,
             exam_rubric=rubric,
@@ -608,7 +809,6 @@ def load_full_session(session_id: str) -> Optional[Dict[str, Any]]:
             students_needing_review=sum(1 for s in student_results if s.has_flags()),
         )
 
-        # Retrieve files
         answer_sheets = get_files_for_session(session_id, "answer_sheet")
         qp_files = get_files_for_session(session_id, "question_paper")
         rubric_files = get_files_for_session(session_id, "rubric")
@@ -629,41 +829,40 @@ def load_full_session(session_id: str) -> Optional[Dict[str, Any]]:
 
 
 def delete_session(session_id: str) -> bool:
-    """
-    Deletes an entire exam session and all associated files and student grades.
-    """
+    """Deletes an entire exam session and all associated files, evaluations, logs, and batch jobs."""
     init_db()
-    with get_connection() as conn:
+    with get_connection() as (conn, pg):
         cursor = conn.cursor()
-        cursor.execute("DELETE FROM uploaded_files WHERE session_id = ?", (session_id,))
-        cursor.execute("DELETE FROM student_evaluations WHERE session_id = ?", (session_id,))
-        cursor.execute("DELETE FROM review_log WHERE session_id = ?", (session_id,))
-        cursor.execute("DELETE FROM exam_sessions WHERE session_id = ?", (session_id,))
+        _exec(cursor, "DELETE FROM uploaded_files WHERE session_id = ?", (session_id,), pg=pg)
+        _exec(cursor, "DELETE FROM student_evaluations WHERE session_id = ?", (session_id,), pg=pg)
+        _exec(cursor, "DELETE FROM review_log WHERE session_id = ?", (session_id,), pg=pg)
+        _exec(cursor, "DELETE FROM batch_jobs WHERE session_id = ?", (session_id,), pg=pg)
+        _exec(cursor, "DELETE FROM exam_sessions WHERE session_id = ?", (session_id,), pg=pg)
         conn.commit()
         return True
 
 
 def get_database_stats() -> Dict[str, Any]:
-    """
-    Returns high-level statistics about the stored database for the sidebar indicator.
-    """
+    """Returns high-level statistics about the stored database for the sidebar indicator."""
     init_db()
-    with get_connection() as conn:
+    with get_connection() as (conn, pg):
         cursor = conn.cursor()
-        cursor.execute("SELECT COUNT(*) FROM exam_sessions")
-        total_sessions = cursor.fetchone()[0]
+        cursor.execute("SELECT COUNT(*) AS cnt FROM exam_sessions")
+        total_sessions = int(cursor.fetchone()["cnt"])
 
-        cursor.execute("SELECT COUNT(*) FROM student_evaluations")
-        total_evaluations = cursor.fetchone()[0]
+        cursor.execute("SELECT COUNT(*) AS cnt FROM student_evaluations")
+        total_evaluations = int(cursor.fetchone()["cnt"])
 
-        cursor.execute("SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM uploaded_files")
-        file_count, total_bytes = cursor.fetchone()
+        cursor.execute("SELECT COUNT(*) AS cnt, COALESCE(SUM(file_size), 0) AS sz FROM uploaded_files")
+        row = cursor.fetchone()
+        file_count, total_bytes = int(row["cnt"]), int(row["sz"])
 
         db_size_mb = 0.0
-        if os.path.exists(DB_PATH):
+        if not pg and os.path.exists(DB_PATH):
             db_size_mb = os.path.getsize(DB_PATH) / (1024 * 1024)
 
         return {
+            "backend": get_database_backend(),
             "total_sessions": total_sessions,
             "total_evaluations": total_evaluations,
             "total_files": file_count,

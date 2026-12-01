@@ -62,23 +62,31 @@ Streamlit Community Cloud is the easiest, fastest, and completely free way to ho
 5. Main file path: `app.py`.
 6. Click **"Deploy!"**.
 
-### Step 3: Configure Cloud Secrets (Optional — For Pre-Configured Keys)
-If you want the deployed app to have API keys pre-filled so teachers/evaluators don't need to type them:
+### Step 3: Configure Cloud Secrets (Required for Security & Persistence)
 1. In your app dashboard on Streamlit Cloud, click the three dots (`...`) in the corner and select **Settings > Secrets**.
-2. Paste your keys:
+2. Paste your configuration:
    ```toml
-   # Anthropic Claude API Key (sk-ant-...)
-   ANTHROPIC_API_KEY = "sk-ant-api03-..."
+   # Access Control (required on any shared/cloud deployment)
+   APP_PASSWORD = "replace-with-a-strong-password"
 
-   # Google Gemini API Key (AIzaSy...)
+   # Persistent Cloud Database (recommended — SQLite on ephemeral containers resets on reboot)
+   DATABASE_URL = "postgresql://user:password@host:5432/dbname?sslmode=require"
+
+   # AI Keys (set at least one)
+   ANTHROPIC_API_KEY = "sk-ant-api03-..."
    GEMINI_API_KEY = "AIzaSy..."
 
-   # Optional: Default Ollama Remote Endpoint (if you host Ollama on a GPU server)
-   # OLLAMA_ENDPOINT = "https://your-ollama-gpu-instance.com"
+   # Optional: University OIDC / SSO (replaces APP_PASSWORD when configured; uses st.login)
+   # [auth]
+   # redirect_uri = "https://your-app.streamlit.app/oauth2callback"
+   # cookie_secret = "long-random-32-byte-secret"
+   # client_id = "your-oidc-client-id"
+   # client_secret = "your-oidc-client-secret"
+   # server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
    ```
-3. Click **Save**. The app will automatically read these secrets!
+3. Click **Save**. The app will automatically connect to PostgreSQL and enforce authentication.
 
-> **Note on Security:** Your local `.env` and `.streamlit/secrets.toml` files are excluded by `.gitignore`, so your personal keys will NEVER be pushed publicly to GitHub. Each user on Streamlit Cloud can also enter their own key via the app sidebar.
+> **Note on Security & DPDP Compliance:** Your local `.env` and `.streamlit/secrets.toml` files are excluded by `.gitignore`. Enable **DPDP Privacy Mode** under *Grading settings* to mask the top name header of Page 1 before sending images to cloud APIs, and name uploaded PDFs by roll number rather than student name.
 
 ---
 
