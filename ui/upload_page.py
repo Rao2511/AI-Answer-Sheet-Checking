@@ -183,7 +183,6 @@ def render_upload_page():
                                     model_name=model_name,
                                     workspace_id=ws_id,
                                     provider=provider,
-                                    endpoint=endpoint,
                                 )
                                 st.markdown("##### 📝 Transcribed Text:")
                                 st.info(transcript)
