@@ -499,3 +499,32 @@ def test_delete_and_replace_answer_sheet(tmp_path, monkeypatch):
     assert database.delete_file("s_del", "answer_sheet", "Roll_102.pdf") is True
     remaining = [f.name for f in database.get_files_for_session("s_del", "answer_sheet")]
     assert remaining == ["Roll_101.pdf"]
+
+
+def test_save_and_clear_api_key(tmp_path, monkeypatch):
+    from core import database
+
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "test_keys.db"))
+    monkeypatch.setattr(database, "DATABASE_URL", "")
+    database.init_db()
+
+    # Global fallback key
+    database.save_api_key("Anthropic Claude", "sk-ant-global-123")
+    assert database.get_saved_api_key("Anthropic Claude") == "sk-ant-global-123"
+    assert database.get_saved_api_key("Anthropic Claude", "prof_a") == "sk-ant-global-123"
+
+    # Per-user key overrides global fallback
+    database.save_api_key("Anthropic Claude", "sk-ant-user-456", "prof_a")
+    database.save_api_key("Google Gemini", "AIzaSy-user-789", "prof_a")
+    assert database.get_saved_api_key("Anthropic Claude", "prof_a") == "sk-ant-user-456"
+    assert database.get_saved_api_key("Google Gemini", "prof_a") == "AIzaSy-user-789"
+    assert database.get_saved_api_key("Anthropic Claude", "prof_b") == "sk-ant-global-123"
+
+    # Clearing user key removes user-scoped entry (falls back to global if present)
+    database.delete_saved_api_key("Google Gemini", "prof_a")
+    assert database.get_saved_api_key("Google Gemini", "prof_a") == ""
+
+    database.delete_saved_api_key("Anthropic Claude", "prof_a")
+    assert database.get_saved_api_key("Anthropic Claude", "prof_a") == ""
+    assert database.get_saved_api_key("Anthropic Claude") == ""
+

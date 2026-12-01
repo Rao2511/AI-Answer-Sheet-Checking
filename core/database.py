@@ -244,6 +244,16 @@ def init_db():
             """
         )
 
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                setting_key TEXT PRIMARY KEY,
+                setting_value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+
         # Lightweight migrations for older SQLite/Postgres databases
         if pg:
             cursor.execute(
@@ -930,3 +940,82 @@ def get_database_stats() -> Dict[str, Any]:
             "total_files": file_count,
             "storage_mb": round(db_size_mb + (total_bytes / (1024 * 1024)), 2),
         }
+
+
+# ─── App Settings & Saved API Keys ──────────────────────────────────────────
+
+def save_setting(key: str, value: str) -> None:
+    """Persists a key-value setting in the database (SQLite or PostgreSQL)."""
+    init_db()
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(
+            cursor,
+            """
+            INSERT INTO app_settings (setting_key, setting_value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(setting_key) DO UPDATE SET
+                setting_value = excluded.setting_value,
+                updated_at = excluded.updated_at;
+            """,
+            (key, value, now),
+            pg=pg,
+        )
+        conn.commit()
+
+
+def get_setting(key: str) -> Optional[str]:
+    """Retrieves a persisted setting value, or None if not found."""
+    init_db()
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(
+            cursor,
+            "SELECT setting_value FROM app_settings WHERE setting_key = ?",
+            (key,),
+            pg=pg,
+        )
+        row = cursor.fetchone()
+        return row["setting_value"] if row else None
+
+
+def delete_setting(key: str) -> bool:
+    """Deletes a persisted setting from the database."""
+    init_db()
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(cursor, "DELETE FROM app_settings WHERE setting_key = ?", (key,), pg=pg)
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def _api_key_setting_name(provider: str, username: str = "") -> str:
+    prov = "claude" if "claude" in (provider or "").lower() else "gemini"
+    clean_u = (username or "").strip().lower()
+    return f"user:{clean_u}:api_key:{prov}" if clean_u else f"api_key:{prov}"
+
+
+def save_api_key(provider: str, api_key: str, username: str = "") -> None:
+    """Saves an API key for the provider (scoped to username if provided)."""
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        raise ValueError("API key cannot be empty.")
+    save_setting(_api_key_setting_name(provider, username), clean_key)
+
+
+def get_saved_api_key(provider: str, username: str = "") -> str:
+    """Returns saved API key (user-scoped first, then global), or ''."""
+    if username:
+        user_val = get_setting(_api_key_setting_name(provider, username))
+        if user_val:
+            return user_val
+    return get_setting(_api_key_setting_name(provider, "")) or ""
+
+
+def delete_saved_api_key(provider: str, username: str = "") -> None:
+    """Deletes saved API key for the given provider and user scope."""
+    if username:
+        delete_setting(_api_key_setting_name(provider, username))
+    delete_setting(_api_key_setting_name(provider, ""))
+

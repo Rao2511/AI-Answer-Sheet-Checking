@@ -1,6 +1,7 @@
 import os
 import streamlit as st
 from core.theme_manager import get_theme
+from core.database import save_api_key, get_saved_api_key, delete_saved_api_key
 
 
 # Navigation items for Answer Sheet Grader
@@ -134,9 +135,12 @@ def render_sidebar():
             test_api_connection,
         )
 
-        # Initialize stored keys from env or secrets if not present
-        if not st.session_state.get("claude_api_key"):
-            c_env = os.getenv("ANTHROPIC_API_KEY", "")
+        # Initialize stored keys from DB, then env or secrets if not present
+        uname = st.session_state.get("authenticated_username", "")
+        if not st.session_state.get("claude_api_key") and not st.session_state.get("claude_key_cleared"):
+            c_env = get_saved_api_key("Anthropic Claude", uname)
+            if not c_env:
+                c_env = os.getenv("ANTHROPIC_API_KEY", "")
             if not c_env and hasattr(st, "secrets"):
                 try:
                     c_env = st.secrets.get("ANTHROPIC_API_KEY", "")
@@ -144,8 +148,10 @@ def render_sidebar():
                     pass
             st.session_state["claude_api_key"] = c_env
 
-        if not st.session_state.get("gemini_api_key"):
-            g_env = os.getenv("GEMINI_API_KEY", "")
+        if not st.session_state.get("gemini_api_key") and not st.session_state.get("gemini_key_cleared"):
+            g_env = get_saved_api_key("Google Gemini", uname)
+            if not g_env:
+                g_env = os.getenv("GEMINI_API_KEY", "")
             if not g_env and hasattr(st, "secrets"):
                 try:
                     g_env = st.secrets.get("GEMINI_API_KEY", "")
@@ -193,6 +199,8 @@ def render_sidebar():
                 "text-transform:uppercase; letter-spacing:0.06em; margin-top:6px; margin-bottom:4px;'>🔴 Claude API Key</p>",
                 unsafe_allow_html=True,
             )
+            if st.session_state.pop("clear_claude_input_pending", False):
+                st.session_state["input_claude_active_key"] = ""
             c_key_input = st.text_input(
                 "Claude API Key",
                 type="password",
@@ -203,9 +211,33 @@ def render_sidebar():
             )
             if c_key_input != st.session_state.get("claude_api_key"):
                 st.session_state["claude_api_key"] = c_key_input
+                if c_key_input.strip():
+                    st.session_state.pop("claude_key_cleared", None)
                 st.session_state.pop("cached_models", None)
             st.session_state["api_key"] = c_key_input
             active_key = c_key_input
+
+            kc1, kc2 = st.columns(2)
+            with kc1:
+                if st.button("💾 Save Key", key="btn_save_claude_key", use_container_width=True):
+                    if c_key_input.strip():
+                        save_api_key("Anthropic Claude", c_key_input.strip(), uname)
+                        st.session_state["claude_api_key"] = c_key_input.strip()
+                        st.session_state.pop("claude_key_cleared", None)
+                        st.success("Claude key saved.")
+                    else:
+                        st.warning("Enter a key first.")
+            with kc2:
+                if st.button("🗑️ Clear", key="btn_clear_claude_key", use_container_width=True):
+                    delete_saved_api_key("Anthropic Claude", uname)
+                    st.session_state["claude_api_key"] = ""
+                    st.session_state["api_key"] = ""
+                    st.session_state["claude_key_cleared"] = True
+                    st.session_state["clear_claude_input_pending"] = True
+                    st.session_state.pop("cached_models", None)
+                    st.rerun()
+            if get_saved_api_key("Anthropic Claude", uname):
+                st.caption("✓ Claude key saved")
 
         else:
             st.markdown(
@@ -213,6 +245,8 @@ def render_sidebar():
                 "text-transform:uppercase; letter-spacing:0.06em; margin-top:6px; margin-bottom:4px;'>🟢 Gemini API Key</p>",
                 unsafe_allow_html=True,
             )
+            if st.session_state.pop("clear_gemini_input_pending", False):
+                st.session_state["input_gemini_active_key"] = ""
             g_key_input = st.text_input(
                 "Gemini API Key",
                 type="password",
@@ -223,9 +257,33 @@ def render_sidebar():
             )
             if g_key_input != st.session_state.get("gemini_api_key"):
                 st.session_state["gemini_api_key"] = g_key_input
+                if g_key_input.strip():
+                    st.session_state.pop("gemini_key_cleared", None)
                 st.session_state.pop("cached_models", None)
             st.session_state["api_key"] = g_key_input
             active_key = g_key_input
+
+            kg1, kg2 = st.columns(2)
+            with kg1:
+                if st.button("💾 Save Key", key="btn_save_gemini_key", use_container_width=True):
+                    if g_key_input.strip():
+                        save_api_key("Google Gemini", g_key_input.strip(), uname)
+                        st.session_state["gemini_api_key"] = g_key_input.strip()
+                        st.session_state.pop("gemini_key_cleared", None)
+                        st.success("Gemini key saved.")
+                    else:
+                        st.warning("Enter a key first.")
+            with kg2:
+                if st.button("🗑️ Clear", key="btn_clear_gemini_key", use_container_width=True):
+                    delete_saved_api_key("Google Gemini", uname)
+                    st.session_state["gemini_api_key"] = ""
+                    st.session_state["api_key"] = ""
+                    st.session_state["gemini_key_cleared"] = True
+                    st.session_state["clear_gemini_input_pending"] = True
+                    st.session_state.pop("cached_models", None)
+                    st.rerun()
+            if get_saved_api_key("Google Gemini", uname):
+                st.caption("✓ Gemini key saved")
 
         # Model Selection
         cached_m = st.session_state.get("cached_models")

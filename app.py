@@ -23,7 +23,7 @@ from ui.admin_page import render_admin_page
 
 import hmac
 import uuid
-from core.database import init_db
+from core.database import init_db, get_saved_api_key
 from core.theme_manager import generate_theme_css
 
 def load_css():
@@ -45,8 +45,11 @@ def init_session_state():
     if 'ai_provider' not in st.session_state:
         st.session_state['ai_provider'] = 'Anthropic Claude'
 
-    if 'claude_api_key' not in st.session_state or not st.session_state['claude_api_key']:
-        c_key = os.getenv("ANTHROPIC_API_KEY", "")
+    uname = st.session_state.get("authenticated_username", "")
+    if ('claude_api_key' not in st.session_state or not st.session_state['claude_api_key']) and not st.session_state.get('claude_key_cleared'):
+        c_key = get_saved_api_key("Anthropic Claude", uname)
+        if not c_key:
+            c_key = os.getenv("ANTHROPIC_API_KEY", "")
         if not c_key and hasattr(st, "secrets"):
             try:
                 c_key = st.secrets.get("ANTHROPIC_API_KEY", "")
@@ -54,8 +57,10 @@ def init_session_state():
                 pass
         st.session_state['claude_api_key'] = c_key
 
-    if 'gemini_api_key' not in st.session_state or not st.session_state['gemini_api_key']:
-        g_key = os.getenv("GEMINI_API_KEY", "")
+    if ('gemini_api_key' not in st.session_state or not st.session_state['gemini_api_key']) and not st.session_state.get('gemini_key_cleared'):
+        g_key = get_saved_api_key("Google Gemini", uname)
+        if not g_key:
+            g_key = os.getenv("GEMINI_API_KEY", "")
         if not g_key and hasattr(st, "secrets"):
             try:
                 g_key = st.secrets.get("GEMINI_API_KEY", "")
