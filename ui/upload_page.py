@@ -292,8 +292,11 @@ def render_upload_page():
                         question_paper_filename=question_paper_file.name,
                         question_paper_text=qp_raw,
                     )
-                    snippet = qp_raw[:1200] + ("\n... [content continues]" if len(qp_raw) > 1200 else "")
-                    st.text_area("Extracted Question Paper Text", value=snippet, height=180, disabled=True)
+                    if qp_raw.strip():
+                        snippet = qp_raw[:1200] + ("\n... [content continues]" if len(qp_raw) > 1200 else "")
+                        st.text_area("Extracted Question Paper Text", value=snippet, height=180, disabled=True)
+                    else:
+                        st.info("📷 Scanned PDF detected (no embedded text). AI will read page images visually during parsing.")
                 except Exception as qp_err:
                     st.warning(f"Could not extract preview: {qp_err}")
         else:
@@ -392,6 +395,15 @@ def render_upload_page():
                             question_paper_filename=qp_name,
                         )
                         st.session_state["parsed_rubric"] = parsed_rubric
+
+                        # Clear cached widget values so Rubric Review shows the newly parsed rubric
+                        stale_prefixes = (
+                            "re_", "qnum_", "qtype_", "qmarks_", "qtext_", "mans_",
+                            "cdesc_", "cmarks_", "cr_",
+                        )
+                        for k in list(st.session_state.keys()):
+                            if k in ("upload_rubric_total_marks", "num_choice_rules_override", "input_exam_total_marks") or k.startswith(stale_prefixes):
+                                st.session_state.pop(k, None)
 
                         # Persist session and rubric to database
                         save_or_update_session(

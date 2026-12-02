@@ -77,7 +77,7 @@ def render_grading_page():
 
     from core.ai_client import is_claude_key
     if is_claude_key(api_key, provider):
-        default_m = "claude-sonnet-5-5"
+        default_m = "claude-sonnet-4-6"
     else:
         default_m = "gemini-2.5-flash"
     selected_model_name = st.session_state.get("selected_model") or default_m

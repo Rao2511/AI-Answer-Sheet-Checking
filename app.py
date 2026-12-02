@@ -77,7 +77,7 @@ def init_session_state():
         st.session_state['ai_provider'] = 'Anthropic Claude'
         st.session_state['api_key'] = st.session_state.get('claude_api_key', '')
         if 'selected_model' not in st.session_state or 'gemini' in st.session_state.get('selected_model', ''):
-            st.session_state['selected_model'] = 'claude-sonnet-5-5'
+            st.session_state['selected_model'] = 'claude-sonnet-4-6'
 
     if 'session_id' not in st.session_state:
         st.session_state['session_id'] = str(uuid.uuid4())[:8]

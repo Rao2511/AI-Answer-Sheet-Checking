@@ -186,7 +186,7 @@ def render_sidebar():
             st.session_state.pop("cached_models", None)
             if is_claude:
                 st.session_state["api_key"] = st.session_state.get("claude_api_key", "")
-                st.session_state["selected_model"] = "claude-sonnet-5-5"
+                st.session_state["selected_model"] = "claude-sonnet-4-6"
             else:
                 st.session_state["api_key"] = st.session_state.get("gemini_api_key", "")
                 st.session_state["selected_model"] = "gemini-2.5-flash"
@@ -297,7 +297,7 @@ def render_sidebar():
             else:
                 model_options = get_available_models(active_key, provider="Google Gemini") if active_key else GEMINI_DEFAULT_MODELS
 
-        default_model = model_options[0] if model_options else ("claude-sonnet-5-5" if is_claude else "gemini-2.5-flash")
+        default_model = model_options[0] if model_options else ("claude-sonnet-4-6" if is_claude else "gemini-2.5-flash")
         current_model = st.session_state.get("selected_model")
         if not current_model or (is_claude and "gemini" in current_model) or (is_gemini and "claude" in current_model):
             current_model = default_model

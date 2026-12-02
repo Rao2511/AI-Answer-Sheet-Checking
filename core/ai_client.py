@@ -15,13 +15,10 @@ from pydantic import BaseModel
 
 # Supported Claude Models
 CLAUDE_MODELS = [
-    "claude-sonnet-5-5",
-    "claude-haiku-5-5",
-    "claude-opus-5-5",
     "claude-sonnet-4-6",
+    "claude-sonnet-4-5",
+    "claude-haiku-4-5",
     "claude-opus-4-6",
-    "claude-sonnet-5",
-    "claude-opus-5",
     "claude-3-5-sonnet-latest",
     "claude-3-5-sonnet-20241022",
 ]
@@ -203,7 +200,7 @@ def _call_claude_multimodal(
     prompt: str,
     images: List[bytes],
     response_schema: Type[BaseModel],
-    preferred_model: str = "claude-sonnet-5-5",
+    preferred_model: str = "claude-sonnet-4-6",
     max_retries: int = 4,
     workspace_id: Optional[str] = None,
     system_prompt: Optional[str] = None,
@@ -356,9 +353,8 @@ def _call_gemini_multimodal(
                 if not text:
                     raise RuntimeError(f"Model {model_name} returned an empty response body (finish_reason={finish}).")
                 clean_json = text.strip()
-                if clean_json.startswith("```"):
-                    clean_json = clean_json.strip("`")
-                    clean_json = clean_json[clean_json.find("{"):]
+                if "{" in clean_json and "}" in clean_json:
+                    clean_json = clean_json[clean_json.find("{") : clean_json.rfind("}") + 1]
                 response_schema.model_validate_json(clean_json)
                 return clean_json
             except TruncatedOutputError:
@@ -401,9 +397,9 @@ def generate_content_with_fallback(
     images = images or []
 
     if is_claude_key(api_key, provider):
-        model = preferred_model or "claude-sonnet-5-5"
+        model = preferred_model or "claude-sonnet-4-6"
         if "gemini" in model.lower():
-            model = "claude-sonnet-5-5"
+            model = "claude-sonnet-4-6"
         kwargs = {}
         if max_tokens:
             kwargs["max_tokens"] = max_tokens
@@ -441,8 +437,8 @@ def generate_content_with_fallback(
 def resolve_model_name(api_key: str, provider: Optional[str], preferred_model: Optional[str]) -> str:
     """Returns the exact model name that generate_content_with_fallback will use."""
     if is_claude_key(api_key, provider):
-        m = preferred_model or "claude-sonnet-5-5"
-        return "claude-sonnet-5-5" if "gemini" in m.lower() else m
+        m = preferred_model or "claude-sonnet-4-6"
+        return "claude-sonnet-4-6" if "gemini" in m.lower() else m
     m = preferred_model or "gemini-2.5-flash"
     return "gemini-2.5-flash" if "claude" in m.lower() else m
 
@@ -475,7 +471,7 @@ def test_api_connection(
 
         chosen_model = model_name
         if not chosen_model or (chosen_model not in remote_models and remote_models):
-            chosen_model = remote_models[0] if remote_models else "claude-sonnet-5-5"
+            chosen_model = remote_models[0] if remote_models else "claude-sonnet-4-6"
 
         try:
             client.messages.create(

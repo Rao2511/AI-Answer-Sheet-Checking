@@ -41,9 +41,9 @@ def render_rubric_editor():
         st.subheader("Exam Details")
         col1, col2, col3 = st.columns(3)
         with col1:
-            exam_title = st.text_input("Exam Title", value=rubric.exam_title)
+            exam_title = st.text_input("Exam Title", value=rubric.exam_title, key="re_exam_title")
         with col2:
-            subject = st.text_input("Subject", value=rubric.subject or "")
+            subject = st.text_input("Subject", value=rubric.subject or "", key="re_subject")
         q_sum = sum(float(q.max_marks) for q in rubric.questions)
         with col3:
             total_marks = st.number_input(
@@ -52,11 +52,12 @@ def render_rubric_editor():
                 max_value=2000.0,
                 value=float(rubric.total_marks if (rubric.total_marks and rubric.total_marks > 0) else q_sum),
                 step=1.0,
+                key="re_total_marks",
                 help=f"Detected question sum is {q_sum:.1f}. Set official total (e.g. 100) if students only answer a subset."
             )
             st.caption(f"Detected questions sum: **{q_sum:.1f}** marks")
             
-        instructions = st.text_area("General Instructions", value=rubric.instructions or "")
+        instructions = st.text_area("General Instructions", value=rubric.instructions or "", key="re_instructions")
 
         if getattr(rubric, "question_paper_text", None):
             with st.expander("📑 View Official Question Paper Reference", expanded=False):

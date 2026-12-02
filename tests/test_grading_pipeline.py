@@ -576,3 +576,98 @@ def test_delete_student_evaluations(tmp_path, monkeypatch):
     assert loaded3["grading_session"] is None or loaded3["grading_session"].student_results == []
 
 
+def test_rubric_parser_docx_normalization_and_scanned_pdf(monkeypatch):
+    import io
+    import json
+    import fitz
+    from docx import Document
+    from core import rubric_parser
+
+    # 1. Build a DOCX with paragraph + table with merged cells in order
+    doc = Document()
+    doc.add_paragraph("Q1. State Ohm's Law. [2 marks]")
+    tbl = doc.add_table(rows=1, cols=2)
+    tbl.cell(0, 0).text = "Formula"
+    tbl.cell(0, 1).text = "V = I * R (2 marks)"
+    buf = io.BytesIO()
+    doc.save(buf)
+    extracted = rubric_parser.extract_text_from_file_bytes(buf.getvalue(), "rubric.docx")
+    assert "State Ohm's Law" in extracted
+    assert "V = I * R" in extracted
+
+    # 2. Verify AI output normalization (case-insensitive question_type, missing criteria, computed total_marks)
+    captured = {}
+
+    def fake_gen(**kwargs):
+        captured["images"] = kwargs.get("images")
+        captured["schema"] = kwargs.get("response_schema")
+        captured["fallback"] = kwargs.get("allow_model_fallback")
+        return json.dumps({
+            "exam_title": "Physics Quiz",
+            "subject": "Physics",
+            "total_marks": 0,
+            "instructions": "",
+            "questions": [
+                {
+                    "question_number": "1",
+                    "question_type": "Multiple Choice",
+                    "question_text": "Unit of resistance?",
+                    "max_marks": 2.0,
+                    "model_answer": "(b) Ohm",
+                    "criteria": [],
+                },
+                {
+                    "question_number": "2",
+                    "question_type": "Math Derivation",
+                    "question_text": "Derive V=IR",
+                    "max_marks": 8.0,
+                    "model_answer": "V = IR",
+                    "criteria": [{"step_description": "Correct proof", "allocated_marks": 8.0}],
+                },
+            ],
+            "choice_rules": [
+                {"group_name": "BadRule", "question_numbers": [], "required_count": 0},
+            ],
+        })
+
+    monkeypatch.setattr(rubric_parser, "generate_content_with_fallback", fake_gen)
+
+    # Create a blank scanned PDF (0 text -> triggers image rendering)
+    pdf_doc = fitz.open()
+    pdf_doc.new_page(width=400, height=400)
+    scanned_pdf_bytes = pdf_doc.tobytes()
+    pdf_doc.close()
+
+    parsed = rubric_parser.parse_rubric_document(
+        file_bytes=buf.getvalue(),
+        filename="rubric.docx",
+        api_key="AIza-test-key",
+        question_paper_bytes=scanned_pdf_bytes,
+        question_paper_filename="qp_scanned.pdf",
+    )
+    assert captured["fallback"] is True
+    assert len(captured["images"]) == 1  # scanned PDF page was attached as an image
+    assert "question_paper_text" not in captured["schema"].model_fields
+    assert parsed.total_marks == 10.0
+    assert parsed.questions[0].question_type.value == "mcq"
+    assert parsed.questions[1].question_type.value == "mathematical"
+    assert len(parsed.questions[0].criteria) == 1
+    assert parsed.choice_rules == []  # invalid rule filtered safely
+
+    # 3. Verify AI failures are surfaced instead of silently returning dummy questions
+    def fake_fail(**kwargs):
+        raise RuntimeError("Invalid API key")
+
+    monkeypatch.setattr(rubric_parser, "generate_content_with_fallback", fake_fail)
+    try:
+        rubric_parser.parse_rubric_document(
+            file_bytes=buf.getvalue(),
+            filename="rubric.docx",
+            api_key="AIza-bad-key",
+        )
+        raise AssertionError("Expected RuntimeError when AI fails")
+    except RuntimeError as exc:
+        assert "Invalid API key" in str(exc)
+
+
+

@@ -145,7 +145,7 @@ def render_student_reports_page():
                         from ui.grading_page import regrade_single_student
                         provider = st.session_state.get("ai_provider", "Anthropic Claude")
                         model_name = st.session_state.get("selected_model") or (
-                            "claude-sonnet-5-5" if "claude" in provider.lower() else "gemini-2.5-flash"
+                            "claude-sonnet-4-6" if "claude" in provider.lower() else "gemini-2.5-flash"
                         )
                         ws_id = st.session_state.get("workspace_id", "")
                         src_fname = student.source_filename or f"{student_name.replace(' ', '_')}.pdf"

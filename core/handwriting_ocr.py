@@ -92,7 +92,7 @@ def transcribe_handwritten_sheet(
         if resolved_ws:
             client_kwargs["default_headers"] = {"anthropic-workspace-id": resolved_ws}
         client = anthropic.Anthropic(**client_kwargs)
-        claude_model = model_name if model_name and "claude" in model_name else "claude-sonnet-5-5"
+        claude_model = model_name if model_name and "claude" in model_name else "claude-sonnet-4-6"
 
         content_blocks = []
         for img_bytes in enhanced_images:
