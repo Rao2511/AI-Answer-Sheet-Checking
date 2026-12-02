@@ -78,35 +78,49 @@ def _submit_provider_batch(
     Returns the provider batch_id / job name.
     """
     if is_claude_key(api_key, provider):
+        from core.ai_client import _NO_FORCED_TOOL_MODELS
+
         client = _claude_client(api_key, workspace_id)
         tool = {
             "name": "submit_result",
             "description": "Submit the structured result.",
             "input_schema": _inline_json_refs(response_schema.model_json_schema()),
         }
-        requests = []
-        for it in items:
-            content_blocks = _claude_image_blocks(it.get("images") or [])
-            content_blocks.append({
-                "type": "text",
-                "text": it["prompt"] + "\n\nSubmit your answer by calling the `submit_result` tool.",
-            })
-            params: Dict[str, Any] = {
-                "model": model_name,
-                "max_tokens": 16000,
-                "messages": [{"role": "user", "content": content_blocks}],
-                "tools": [tool],
-                "tool_choice": {"type": "tool", "name": "submit_result"},
-            }
-            if system_prompt:
-                params["system"] = [{
-                    "type": "text",
-                    "text": system_prompt,
-                    "cache_control": {"type": "ephemeral"},
-                }]
-            requests.append({"custom_id": it["custom_id"], "params": params})
+        use_forced = model_name not in _NO_FORCED_TOOL_MODELS
 
-        batch = client.messages.batches.create(requests=requests)
+        def _build_requests(force: bool) -> List[Dict[str, Any]]:
+            reqs = []
+            for it in items:
+                content_blocks = _claude_image_blocks(it.get("images") or [])
+                content_blocks.append({
+                    "type": "text",
+                    "text": it["prompt"] + "\n\nSubmit your answer by calling the `submit_result` tool.",
+                })
+                params: Dict[str, Any] = {
+                    "model": model_name,
+                    "max_tokens": 16000,
+                    "messages": [{"role": "user", "content": content_blocks}],
+                    "tools": [tool],
+                    "tool_choice": {"type": "tool", "name": "submit_result"} if force else {"type": "auto"},
+                }
+                if system_prompt:
+                    params["system"] = [{
+                        "type": "text",
+                        "text": system_prompt,
+                        "cache_control": {"type": "ephemeral"},
+                    }]
+                reqs.append({"custom_id": it["custom_id"], "params": params})
+            return reqs
+
+        try:
+            batch = client.messages.batches.create(requests=_build_requests(use_forced))
+        except Exception as e:
+            low = str(e).lower()
+            if use_forced and "tool_choice" in low and ("not supported" in low or "does not support" in low):
+                _NO_FORCED_TOOL_MODELS.add(model_name)
+                batch = client.messages.batches.create(requests=_build_requests(False))
+            else:
+                raise
         return batch.id
 
     client = genai.Client(api_key=api_key.strip())
@@ -189,6 +203,11 @@ def _fetch_batch_outputs(
                 tool_inputs = [b.input for b in msg.content if getattr(b, "type", "") == "tool_use"]
                 if tool_inputs:
                     outputs[cid] = json.dumps(tool_inputs[0])
+                else:
+                    text_parts = [b.text for b in msg.content if getattr(b, "type", "") == "text" and getattr(b, "text", None)]
+                    raw = "\n".join(text_parts).strip()
+                    if "{" in raw and "}" in raw:
+                        outputs[cid] = raw[raw.find("{") : raw.rfind("}") + 1]
         return outputs
 
     client = genai.Client(api_key=api_key.strip())

@@ -670,4 +670,65 @@ def test_rubric_parser_docx_normalization_and_scanned_pdf(monkeypatch):
         assert "Invalid API key" in str(exc)
 
 
+def test_claude_tool_choice_auto_fallback(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from pydantic import BaseModel
+    from core import ai_client
+
+    class _Out(BaseModel):
+        value: int
+
+    ai_client._NO_FORCED_TOOL_MODELS.clear()
+    seen_choices = []
+
+    class _FakeMessages:
+        def __init__(self):
+            self.calls = 0
+
+        def create(self, **kwargs):
+            seen_choices.append(kwargs.get("tool_choice"))
+            self.calls += 1
+            if kwargs.get("tool_choice") == {"type": "tool", "name": "submit_result"}:
+                raise RuntimeError(
+                    "Error code: 400 - {'type': 'error', 'error': {'type': 'invalid_request_error', "
+                    "'message': 'tool_choice: type \"tool\" and \"any\" are not supported for this model.'}}"
+                )
+            if self.calls == 2:
+                return SimpleNamespace(
+                    stop_reason="end_turn",
+                    content=[SimpleNamespace(type="tool_use", input={"value": 42})],
+                )
+            return SimpleNamespace(
+                stop_reason="end_turn",
+                content=[SimpleNamespace(type="text", text="Here is JSON:\n```json\n{\"value\": 99}\n```")],
+            )
+
+    fake_client = SimpleNamespace(messages=_FakeMessages())
+    monkeypatch.setattr(ai_client, "_claude_client", lambda api_key, ws_id=None: fake_client)
+
+    out1 = ai_client._call_claude_multimodal(
+        api_key="sk-ant-test",
+        prompt="test",
+        images=[],
+        response_schema=_Out,
+        preferred_model="claude-opus-5-5",
+    )
+    assert json.loads(out1) == {"value": 42}
+    assert "claude-opus-5-5" in ai_client._NO_FORCED_TOOL_MODELS
+    assert seen_choices == [{"type": "tool", "name": "submit_result"}, {"type": "auto"}]
+
+    # Subsequent call uses 'auto' immediately and handles plain JSON text response
+    out2 = ai_client._call_claude_multimodal(
+        api_key="sk-ant-test",
+        prompt="test2",
+        images=[],
+        response_schema=_Out,
+        preferred_model="claude-opus-5-5",
+    )
+    assert json.loads(out2) == {"value": 99}
+    assert seen_choices[-1] == {"type": "auto"}
+
+
+
 

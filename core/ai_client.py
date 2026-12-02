@@ -195,6 +195,27 @@ def delete_gemini_cache(api_key: str, cache_name: Optional[str]) -> None:
         pass
 
 
+_NO_FORCED_TOOL_MODELS = set()
+
+
+def _extract_claude_structured_payload(message: Any, response_schema: Type[BaseModel]) -> str:
+    """Extracts and validates structured JSON from a Claude response (tool_use first, then text)."""
+    tool_inputs = [b.input for b in message.content if getattr(b, "type", "") == "tool_use"]
+    if tool_inputs:
+        payload = json.dumps(tool_inputs[0])
+        response_schema.model_validate_json(payload)
+        return payload
+
+    text_parts = [b.text for b in message.content if getattr(b, "type", "") == "text" and getattr(b, "text", None)]
+    raw_text = "\n".join(text_parts).strip()
+    if "{" in raw_text and "}" in raw_text:
+        candidate = raw_text[raw_text.find("{") : raw_text.rfind("}") + 1]
+        response_schema.model_validate_json(candidate)
+        return candidate
+
+    raise RuntimeError("Claude validation error: response did not contain a tool_use call or valid JSON.")
+
+
 def _call_claude_multimodal(
     api_key: str,
     prompt: str,
@@ -209,10 +230,17 @@ def _call_claude_multimodal(
 ) -> str:
     """
     Invokes Claude with images and returns JSON matching `response_schema`.
-    Uses forced tool use and prompt caching on `system_prompt`.
-    Raises TruncatedOutputError instead of silently repairing cut-off output.
+    Uses forced tool use (falling back to tool_choice='auto' for models that disallow forced tools)
+    and prompt caching on `system_prompt`. Raises TruncatedOutputError on cut-off output.
     """
     client = _claude_client(api_key, workspace_id)
+
+    schema_dict = _inline_json_refs(response_schema.model_json_schema())
+    tool = {
+        "name": "submit_result",
+        "description": "Submit the structured result.",
+        "input_schema": schema_dict,
+    }
 
     content_blocks = []
     for img_bytes in images:
@@ -224,14 +252,11 @@ def _call_claude_multimodal(
         })
     content_blocks.append({
         "type": "text",
-        "text": prompt + "\n\nSubmit your answer by calling the `submit_result` tool.",
+        "text": (
+            prompt
+            + "\n\nIMPORTANT: Submit your complete response strictly by calling the `submit_result` tool."
+        ),
     })
-
-    tool = {
-        "name": "submit_result",
-        "description": "Submit the structured result.",
-        "input_schema": _inline_json_refs(response_schema.model_json_schema()),
-    }
 
     models_to_try = [preferred_model]
     if allow_model_fallback:
@@ -240,14 +265,22 @@ def _call_claude_multimodal(
     model_errors = {}
     for model_name in models_to_try:
         tokens = max_tokens
-        for attempt in range(1, max_retries + 1):
+        use_forced_tool = model_name not in _NO_FORCED_TOOL_MODELS
+        attempt = 0
+        tool_fallback_retries = 0
+        while attempt < max_retries:
+            attempt += 1
             try:
                 create_kwargs = {
                     "model": model_name,
                     "max_tokens": tokens,
                     "messages": [{"role": "user", "content": content_blocks}],
                     "tools": [tool],
-                    "tool_choice": {"type": "tool", "name": "submit_result"},
+                    "tool_choice": (
+                        {"type": "tool", "name": "submit_result"}
+                        if use_forced_tool
+                        else {"type": "auto"}
+                    ),
                 }
                 if system_prompt:
                     create_kwargs["system"] = [{
@@ -270,21 +303,32 @@ def _call_claude_multimodal(
                         "Try fewer pages per request."
                     )
 
-                tool_inputs = [b.input for b in message.content if getattr(b, "type", "") == "tool_use"]
-                if not tool_inputs:
-                    raise RuntimeError("Claude did not return a structured result.")
-                payload = json.dumps(tool_inputs[0])
-                response_schema.model_validate_json(payload)
-                return payload
+                return _extract_claude_structured_payload(message, response_schema)
 
             except TruncatedOutputError:
                 raise
             except Exception as e:
                 err_str = str(e)
+                low = err_str.lower()
+                if use_forced_tool and "tool_choice" in low and (
+                    "not supported" in low or "does not support" in low or "unsupported" in low
+                ):
+                    _NO_FORCED_TOOL_MODELS.add(model_name)
+                    use_forced_tool = False
+                    if tool_fallback_retries < 2:
+                        tool_fallback_retries += 1
+                        attempt -= 1  # Immediate retry with tool_choice='auto'
+                        _safe_log(
+                            f"[AI_CLIENT] '{model_name}' does not support forced tool_choice; retrying with tool_choice='auto'."
+                        )
+                        continue
+
                 model_errors[model_name] = err_str
                 _safe_log(f"[AI_CLIENT] Claude '{model_name}' attempt {attempt}/{max_retries}: {err_str[:300]}")
                 _raise_if_fatal_claude_error(err_str, e)
-                if attempt < max_retries and (_is_transient(err_str) or "validation" in err_str.lower()):
+                if attempt < max_retries and (
+                    _is_transient(err_str) or "validation" in low or "json" in low
+                ):
                     time.sleep(min(2 ** attempt, 30) + random.uniform(0.5, 1.5))
                     continue
                 break
