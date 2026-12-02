@@ -156,17 +156,52 @@ def rubric_warnings(rubric: ExamRubric) -> List[str]:
 # ─── MCQ deterministic check ─────────────────────────────────────────────────
 
 _OPTION_RE = re.compile(r"(?<![a-z])\(?([a-e])\)?(?![a-z])", re.IGNORECASE)
+_MULTI_OPT_RE = re.compile(
+    r"\(([a-e])\)|\b([a-e])\s*(?:,|/|or|and)\s*([a-e])\b",
+    re.IGNORECASE,
+)
+_LEADING_OPT_RE = re.compile(
+    r"^\s*(?:(?:q\.?\s*\d+\s*[:.\-]?\s*)?(?:ans(?:wer)?|option|opt)\s*[:.\-]?\s*)?\(?([a-e])\)?(?:\s*[:.\-)]|\s|$)",
+    re.IGNORECASE,
+)
+
+
+def _has_multiple_options(text: str) -> bool:
+    paren_opts = {m.lower() for m in re.findall(r"\(([a-e])\)", text, re.IGNORECASE)}
+    if len(paren_opts) > 1:
+        return True
+    if re.search(r"\b([a-e])\b\s*(?:,|/|or|&)\s*\b([a-e])\b", text, re.IGNORECASE):
+        pairs = re.findall(r"\b([a-e])\b\s*(?:,|/|or|&)\s*\b([a-e])\b", text, re.IGNORECASE)
+        for x, y in pairs:
+            if x.lower() != y.lower():
+                return True
+    if len(text.strip()) <= 12:
+        raw_letters = {m.group(1).lower() for m in _OPTION_RE.finditer(text)}
+        if len(raw_letters) > 1:
+            return True
+    return False
 
 
 def _single_option(text: str) -> Optional[str]:
-    """Returns the single option letter in a short answer, or None if absent/ambiguous."""
+    """Returns the single option letter in an answer, or None if absent/ambiguous."""
     if not text:
         return None
-    t = text.strip().lower()
-    t = re.sub(r"^(ans(wer)?|option|opt)\s*[:.\-]?\s*", "", t)
-    if len(t) > 25:
+    t = text.strip()
+    if _has_multiple_options(t):
         return None
-    letters = set(m.group(1).lower() for m in _OPTION_RE.finditer(t))
+    # Explicit leading option marker e.g. '(b) a constant', 'Answer: c) Ohm', 'Option B'
+    m_lead = _LEADING_OPT_RE.match(t)
+    if m_lead:
+        # Avoid mistaking English word 'a ...' as option 'a' unless explicitly marked like '(a)', 'a)', 'a.', or standalone 'a'/'A'
+        letter = m_lead.group(1).lower()
+        rest = t[m_lead.end():].strip()
+        explicit_marker = bool(re.match(r"^\s*(?:(?:ans(?:wer)?|option|opt)\b|\([a-e]\)|[a-e]\s*[).:\-])", t, re.IGNORECASE))
+        if explicit_marker or not rest:
+            return letter
+    t_low = re.sub(r"^(ans(wer)?|option|opt)\s*[:.\-]?\s*", "", t.lower())
+    if len(t_low) > 25:
+        return None
+    letters = {m.group(1).lower() for m in _OPTION_RE.finditer(t_low)}
     return letters.pop() if len(letters) == 1 else None
 
 
@@ -258,7 +293,8 @@ def score_question(
     if expected and assessment.attempted:
         chosen = _single_option(transcription)
         if chosen is None:
-            review_reasons.append("MCQ: could not identify exactly one chosen option.")
+            if _has_multiple_options(transcription) or len(transcription) <= 3:
+                review_reasons.append("MCQ: could not identify exactly one chosen option.")
         else:
             det_marks = max_marks if chosen == expected else 0.0
             if abs(det_marks - marks) > 0.01:
@@ -441,8 +477,8 @@ def build_student_result(
 def apply_second_pass(
     first: StudentGradingResult,
     second: StudentGradingResult,
-    abs_threshold: float = 1.0,
-    rel_threshold: float = 0.25,
+    abs_threshold: float = 1.5,
+    rel_threshold: float = 0.30,
 ) -> StudentGradingResult:
     """
     Flags questions where two independent grading passes disagree.

@@ -339,7 +339,7 @@ class QuestionAssessment(BaseModel):
     deduction_reasons: List[str] = Field(default_factory=list)
     needs_human_review: bool = Field(
         default=False,
-        description="True if the answer is ambiguous, the rubric does not clearly cover it, or reading it was uncertain"
+        description="True ONLY if a grading-critical portion affecting >=1 mark is genuinely unreadable/ambiguous or conflicting answers exist"
     )
     review_note: Optional[str] = Field(default=None, description="Why a human should review (if needs_human_review)")
 

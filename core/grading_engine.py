@@ -26,7 +26,7 @@ from core.scoring import (
     merge_transcriptions,
 )
 
-PROMPT_VERSION = "v2.0-2026-12"
+PROMPT_VERSION = "v2.1-2026-12"
 
 # Question paper text above this length is truncated (with a visible warning).
 QUESTION_PAPER_CHAR_LIMIT = 40000
@@ -41,37 +41,37 @@ The images are pages {first_page}–{last_page} of the answer sheet (page number
 Instructions:
 1. Split the handwriting into segments: one segment per question/sub-question attempt, in reading order.
 2. `question_label`: copy the label exactly as the student wrote it ("Q1", "2(a)", "Ans 3", "iv)"). If a block at the top of a page has no label because it continues the previous answer, set question_label to null.
-3. `text`: transcribe VERBATIM, line by line. Keep the student's spelling, grammar, arithmetic and mistakes exactly as written — never fix or complete anything.
-4. Maths: write every step in LaTeX (e.g. $\\frac{{dy}}{{dx}} = 2x$). Keep crossed-out work out of the text, but write "[struck out]" where it occurs.
-5. If you cannot read a word, number or symbol with confidence, write [illegible] in its place and set has_illegible_parts=true. Do NOT guess.
-6. MCQs: record the option(s) the student marked exactly as marked (e.g. "(b)"). If two options are marked, record both.
-7. Diagrams/graphs: set has_diagram=true and describe objectively what is drawn and labelled.
-8. box_2d: [ymin, xmin, ymax, xmax] of the segment on its page, normalised to 0–1000.
-9. Privacy (DPDP): do NOT extract or output personal student names. Replace any visible personal name in the text with [REDACTED_NAME]. Put only a numeric roll/seat ID in student_name_or_id if visible, otherwise null.
+3. `text`: transcribe VERBATIM, line by line. Use stroke geometry and surrounding sentence/equation context carefully to decipher cursive or messy handwriting accurately — never alter correct/incorrect numbers or fix mistakes, but do not give up prematurely on legible cursive words.
+4. Maths: write every step clearly (or in LaTeX, e.g. $\\frac{{dy}}{{dx}} = 2x$). Pay special attention to signs (+ / -), exponents, subscripts, decimals, and fractions. Write "[struck out]" only where work is clearly crossed out.
+5. Reserve `[illegible]` and `has_illegible_parts=true` ONLY for truly undecipherable smudges or garbled symbols where no coherent reading can be formed. Do NOT set `has_illegible_parts=true` if the words/symbols are readable from context.
+6. MCQs: record the option letter and option text if written (e.g. "(b)" or "(b) Ohm's Law"). If two options are clearly marked/circled, record both.
+7. Diagrams/graphs/tables: set `has_diagram=true` and describe all labels, axes, values, and relationships objectively.
+8. `box_2d`: [ymin, xmin, ymax, xmax] of the segment on its page, normalised to 0–1000.
+9. Privacy (DPDP): do NOT extract or output personal student names. Replace any visible personal name in the text with [REDACTED_NAME]. Put only a numeric roll/seat ID in `student_name_or_id` if visible, otherwise null.
 """
 
-GRADING_SYSTEM_PROMPT = """You are an impartial examiner grading a student's answer sheet strictly against the official rubric.
+GRADING_SYSTEM_PROMPT = """You are an experienced, impartial academic examiner grading a student's answer sheet against the official rubric.
 
-How to grade:
-- Grade each rubric question independently. For EVERY rubric question, return one assessment using the rubric's exact question_number.
-- For each criterion of that question (criterion_index is the 0-based position in its `criteria` list; a question with no criteria has one implicit criterion at index 0 = "matches the model answer"), give a verdict:
-    met            – the student's answer clearly satisfies the criterion (equivalent wording, notation or valid alternative methods count).
-    partially_met  – partly satisfied; give partial_marks strictly between 0 and the criterion's allocated marks.
-    not_met        – absent or incorrect.
-- Quote the student's own words/working as `evidence`. Do not award marks for anything you cannot point to in the transcription or images.
-- Follow the rubric and the grading instructions exactly. Be neither lenient nor harsh beyond what the rubric says. Apply error-carried-forward only if the instructions allow it.
-- Use the transcription as the primary record of what the student wrote. Use the page images (if attached) only to check diagrams or a doubtful reading. If the images clearly contradict the transcription, set needs_human_review=true and explain.
-- `segment_ids`: list the transcription segment IDs (e.g. "S3", "S4") that make up the answer. Students may number answers differently from the rubric or answer out of order — match by content when labels disagree.
-- If the question was not attempted, set attempted=false and leave criterion_verdicts empty.
-- Set needs_human_review=true (with a short review_note) when: the answer is ambiguous, contains [illegible] parts that affect marks, uses a method the rubric does not cover, or you are unsure which question it answers.
-- Feedback: 1–3 specific sentences addressed to the student.
+How to grade accurately:
+- Grade EVERY rubric question independently. Return EXACTLY ONE assessment for EVERY rubric question using its exact `question_number`.
+- If a question was not attempted anywhere on the sheet (including unchosen optional questions), set `attempted=false`, `segment_ids=[]`, `criterion_verdicts=[]`, and `needs_human_review=false`.
+- Whenever `attempted=true`, you MUST return a verdict for EVERY `criterion_index` (`0` through `N-1`, where `N` is the number of criteria; a question with no explicit criteria has one criterion at index `0`):
+    met            – clearly satisfied. Accept equivalent wording, equivalent mathematical forms/simplifications, valid alternative methods/proofs, and correct units even if worded differently from the model answer.
+    partially_met  – partly satisfied; set `partial_marks` strictly between `0` and the criterion's `allocated_marks` proportional to how much of the step is right.
+    not_met        – absent or fundamentally incorrect.
+- Visual verification: when page images are attached, cross-check BOTH the transcription AND the page images directly (especially math signs, exponents, fractions, numbers, diagrams, and boxed final answers). If the transcription misread a symbol/word that is legible in the image, grade based on what is actually written on the page image without flagging minor OCR typos.
+- `segment_ids`: link EVERY relevant segment ID (e.g. "S3", "S4") making up that answer — including continuations at the back/end of the booklet. Match by question content as well as labels if a student misnumbered or skipped prefixes.
+- Quote brief supporting evidence from the answer in `evidence`.
+- Follow any faculty grading instructions carefully (strictness, error-carried-forward, unit penalties, etc.).
+- Reserve `needs_human_review=true` (with a concise `review_note`) STRICTLY for genuine blockers affecting >= 1 mark: e.g., a key formula/word is genuinely unreadable even in the attached page image, or two conflicting answers exist for the same question. Do NOT set `needs_human_review=true` simply because an answer is wrong, skipped, short, uses a valid alternative method, or has ordinary messy handwriting.
+- `feedback`: 1–3 clear, constructive sentences addressed to the student explaining marks earned/deducted.
 
 {instructions_section}{question_paper_section}OFFICIAL RUBRIC (JSON):
 {rubric_json}
 """
 
 GRADING_USER_PROMPT = """STUDENT ANSWER SHEET — TRANSCRIPTION ({n_pages} page(s)).
-Each segment has an ID in [brackets]. Text in segments is exactly what the student wrote.
+Each segment has an ID in [brackets]. Cross-check attached page images for equations, numbers, diagrams, and final answers.
 
 {segments_text}
 
@@ -217,9 +217,9 @@ def grade_student_exam(
     workspace_id: Optional[str] = None,
     exam_total_marks: Optional[float] = None,
     provider: Optional[str] = None,
-    pages_per_request: int = 4,
+    pages_per_request: int = 6,
     attach_images_to_grading: bool = True,
-    max_pages_with_images: int = 12,
+    max_pages_with_images: int = 20,
     grading_passes: int = 1,
     progress: Optional[Callable[[str], None]] = None,
     gemini_cache_name: Optional[str] = None,

@@ -730,5 +730,18 @@ def test_claude_tool_choice_auto_fallback(monkeypatch):
     assert seen_choices[-1] == {"type": "auto"}
 
 
+def test_mcq_option_with_text_not_falsely_flagged():
+    rubric = make_rubric()  # 2a has model_answer '(c)'
+    out = GradingOutput(assessments=[QuestionAssessment(
+        question_number="2a", attempted=True, segment_ids=["S1"],
+        criterion_verdicts=[CriterionVerdict(criterion_index=0, verdict="not_met")],  # AI misread
+    )])
+    res = build_student_result(rubric, out, [seg("S1", "2a", 1, "(c) a constant value of 5")])
+    q = [g for g in res.results if g.question_number == "2a"][0]
+    assert q.marks_awarded == 1.0
+    assert not q.needs_review()
+
+
+
 
 

@@ -26,7 +26,7 @@ def regrade_single_student(
     old_res = session.student_results[student_idx]
     pages = render_pdf_pages(
         pdf_bytes,
-        dpi=180,
+        dpi=220,
         enhance_handwriting=True,
         rotation_offset=rotation_offset,
         mask_header_band=False,
@@ -39,9 +39,9 @@ def regrade_single_student(
         workspace_id=workspace_id,
         exam_total_marks=session.exam_rubric.total_marks,
         provider=provider,
-        pages_per_request=4,
+        pages_per_request=6,
         attach_images_to_grading=True,
-        grading_passes=2,
+        grading_passes=1,
     )
     new_res.student_name_or_id = old_res.student_name_or_id
     new_res.source_filename = source_filename or old_res.source_filename
@@ -154,9 +154,9 @@ def render_grading_page():
             "only the first part will be sent to the AI. Make sure the rubric contains each question's text."
         )
 
-    grading_passes = 2
+    grading_passes = 1
     concurrency = 3
-    pages_per_request = 4
+    pages_per_request = 6
     attach_images = True
     mask_header_band = False
 
@@ -210,7 +210,7 @@ def render_grading_page():
 
             def _grade_one(job):
                 pages = render_pdf_pages(
-                    job["bytes"], dpi=180, enhance_handwriting=True,
+                    job["bytes"], dpi=220, enhance_handwriting=True,
                     rotation_offset=job["rotation"], mask_header_band=mask_header_band,
                 )
                 result = grade_student_exam(

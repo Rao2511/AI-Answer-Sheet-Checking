@@ -16,9 +16,9 @@ from core.ai_client import generate_content_with_fallback
 
 def enhance_handwriting_image(
     img_bytes: bytes,
-    contrast_boost: float = 1.4,
-    sharpness_boost: float = 1.6,
-    auto_contrast_cutoff: int = 1,
+    contrast_boost: float = 1.18,
+    sharpness_boost: float = 1.2,
+    auto_contrast_cutoff: float = 0.5,
 ) -> bytes:
     """
     Enhances scanned student answer sheet images to make handwritten pen/pencil strokes
