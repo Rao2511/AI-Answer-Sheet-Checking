@@ -929,8 +929,39 @@ def serve_root():
 @app.get("/{full_path:path}")
 def serve_spa_assets(full_path: str):
     if full_path.startswith("api/"):
-        raise HTTPException(status_code=404, detail="API route not found.")
+        raise HTTPException(status_code=404, detail=f"API route not found: /{full_path}")
     candidate = os.path.normpath(os.path.join(_PUBLIC_DIR, full_path))
     if candidate.startswith(_PUBLIC_DIR) and os.path.isfile(candidate):
         return FileResponse(candidate)
     return FileResponse(os.path.join(_PUBLIC_DIR, "index.html"), media_type="text/html")
+
+
+class _VercelPathMiddleware:
+    """Restores original /api/* path passed via __vpath when Vercel rewrites to /api/index.py."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            from urllib.parse import parse_qsl, urlencode
+
+            raw_qs = scope.get("query_string", b"").decode("latin-1")
+            pairs = parse_qsl(raw_qs, keep_blank_values=True)
+            vpath = None
+            kept = []
+            for k, v in pairs:
+                if k == "__vpath" and not vpath:
+                    vpath = v
+                else:
+                    kept.append((k, v))
+            if vpath:
+                if not vpath.startswith("/"):
+                    vpath = "/" + vpath
+                scope["path"] = vpath
+                scope["raw_path"] = vpath.encode("latin-1")
+                scope["query_string"] = urlencode(kept).encode("latin-1")
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_VercelPathMiddleware)

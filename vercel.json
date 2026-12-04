@@ -2,8 +2,12 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "rewrites": [
     {
-      "source": "/(.*)",
-      "destination": "/api/index.py"
+      "source": "/api/(.*)",
+      "destination": "/api/index.py?__vpath=/api/$1"
+    },
+    {
+      "source": "/((?!api/|upgrad_logo\\.jpg|app\\.js|styles\\.css|favicon\\.ico).*)",
+      "destination": "/index.html"
     }
   ]
 }
