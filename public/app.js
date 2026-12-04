@@ -373,7 +373,7 @@ function renderUploadPage() {
   $("page-container").innerHTML = `
     <div class="page-header">
       <h1>📤 Upload Examination Documents</h1>
-      <div class="muted">Upload student PDFs, official question paper, and marking scheme / rubric (`.pdf` or `.docx`).</div>
+      <div class="muted">Upload student PDFs, official question paper, and marking scheme / rubric (<code>.pdf</code> or <code>.docx</code>).</div>
     </div>
     <div class="grid-3">
       <div class="card">
@@ -1089,7 +1089,7 @@ function renderDownloadsPage() {
 function renderAccuracyPage() {
   $("page-container").innerHTML = `
     <div class="page-header"><h1>🎯 Accuracy Benchmark</h1>
-      <div class="muted">Compare AI original marks against a teacher-marked CSV (`student_id,question_number,teacher_marks`).</div>
+      <div class="muted">Compare AI original marks against a teacher-marked CSV (<code>student_id,question_number,teacher_marks</code>).</div>
     </div>
     <div class="card">
       <input id="acc-csv" type="file" accept=".csv" />
