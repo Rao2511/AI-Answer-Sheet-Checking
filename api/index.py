@@ -26,7 +26,7 @@ except Exception:
     pass
 
 from fastapi import Cookie, Depends, FastAPI, File, Form, HTTPException, Response, UploadFile
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from core.ai_client import (
@@ -897,3 +897,23 @@ async def check_accuracy(
         report["worst"] = worst.to_dict("records")
     report.pop("merged", None)
     return JSONResponse(report)
+
+
+# ─── Static SPA Frontend Serving (Vercel fallback) ───────────────────────────
+
+_PUBLIC_DIR = os.path.join(BASE_DIR, "public")
+
+
+@app.get("/")
+def serve_root():
+    return FileResponse(os.path.join(_PUBLIC_DIR, "index.html"), media_type="text/html")
+
+
+@app.get("/{full_path:path}")
+def serve_spa_assets(full_path: str):
+    if full_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="API route not found.")
+    candidate = os.path.normpath(os.path.join(_PUBLIC_DIR, full_path))
+    if candidate.startswith(_PUBLIC_DIR) and os.path.isfile(candidate):
+        return FileResponse(candidate)
+    return FileResponse(os.path.join(_PUBLIC_DIR, "index.html"), media_type="text/html")
