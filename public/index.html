@@ -6,7 +6,7 @@
   <title>upGrad School of Technology — Answer Sheet Grader</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/styles.css" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
 </head>
@@ -18,7 +18,7 @@
       <div class="auth-header">
         <img src="/upgrad_logo.jpg" alt="upGrad Logo" class="auth-logo" onerror="this.style.display='none'" />
         <div class="brand-title">Answer Sheet Grader</div>
-        <div class="brand-sub">upGrad School of Technology &bull; AI Evaluation Portal</div>
+        <div class="brand-sub">upGrad School of Technology &bull; Faculty Portal</div>
       </div>
 
       <div id="auth-alert" class="alert hidden"></div>
@@ -26,7 +26,7 @@
       <!-- Setup First Admin Form -->
       <form id="setup-form" class="hidden">
         <h3>👑 First-Time Admin Setup</h3>
-        <p class="muted">Create the initial Administrator account to secure your faculty grading workspace.</p>
+        <p class="muted">Create the initial Administrator account to secure your grading workspace.</p>
         <label>Full Name</label>
         <input id="setup-name" type="text" placeholder="Dr. Bhavinhya Rao" required />
         <label>Admin Username</label>
@@ -41,12 +41,11 @@
       <!-- Login Form -->
       <form id="login-form" class="hidden">
         <h3>🔐 Faculty &amp; Admin Sign In</h3>
-        <p class="muted" style="margin-top:0;">Sign in to access exam sessions, rubrics, and automated evaluation.</p>
         <label>Username <span id="login-user-hint" class="muted"></span></label>
         <input id="login-user" type="text" placeholder="username" autocomplete="username" />
         <label>Password</label>
         <input id="login-pass" type="password" placeholder="••••••••" autocomplete="current-password" required />
-        <button type="submit" class="btn btn-primary full-width">Sign In to Workspace</button>
+        <button type="submit" class="btn btn-primary full-width">Sign In</button>
       </form>
     </div>
   </div>
@@ -54,58 +53,16 @@
   <!-- Main Workspace -->
   <div id="app-shell" class="app-shell hidden">
     <aside class="sidebar">
-      <div class="sidebar-brand">
-        <img src="/upgrad_logo.jpg" alt="upGrad Logo" class="sidebar-logo" onerror="this.style.display='none'" />
-        <div>
-          <div class="sidebar-title">Answer Sheet Grader</div>
-          <div class="sidebar-sub">upGrad School of Technology</div>
-        </div>
-      </div>
-
-      <div class="user-pill">
-        <div class="user-info">
-          <div class="user-avatar">🎓</div>
-          <div>
-            <strong id="sb-user-name">Faculty</strong>
-            <div><span id="sb-user-role" class="badge">faculty</span></div>
-          </div>
-        </div>
-        <button id="btn-logout" class="btn btn-sm">Logout</button>
-      </div>
-
-      <div class="sb-section sb-box">
-        <div class="sb-label">📚 Exam Session</div>
-        <select id="session-select"></select>
-        <div class="btn-row">
-          <button id="btn-new-session" class="btn btn-sm flex-1">+ New Exam</button>
-          <button id="btn-del-session" class="btn btn-sm">🗑️ Delete</button>
-        </div>
-      </div>
-
-      <div class="sb-section sb-box">
-        <div class="sb-label">🤖 AI Engine</div>
-        <select id="provider-select">
-          <option value="Anthropic Claude">Anthropic Claude</option>
-          <option value="Google Gemini">Google Gemini</option>
-        </select>
-        <input id="api-key-input" type="password" placeholder="Enter API Key (sk-ant-... or AIza...)" />
-        <div class="btn-row">
-          <button id="btn-save-key" class="btn btn-sm flex-1">💾 Save Key</button>
-          <button id="btn-clear-key" class="btn btn-sm">🗑️ Clear</button>
-        </div>
-        <div id="key-status-caption" class="muted tiny"></div>
-        <select id="model-select"></select>
-        <button id="btn-test-ai" class="btn btn-sm full-width">🔌 Test Connection</button>
-        <div id="ai-test-msg" class="tiny"></div>
+      <div class="sb-brand-centered">
+        <img src="/upgrad_logo.jpg" alt="upGrad Logo" class="sb-logo-wide" onerror="this.style.display='none'" />
+        <div class="sb-app-title">Answer Sheet Grader</div>
       </div>
 
       <nav class="sb-nav" id="sidebar-nav">
-        <div class="sb-label" style="padding: 4px 6px 2px;">Workflow</div>
         <button class="nav-btn active" data-page="upload"><span>📤 Upload Documents</span></button>
         <button class="nav-btn" data-page="rubric"><span>📋 Rubric Review</span></button>
         <button class="nav-btn" data-page="grade"><span>⚡ Auto-Grade Exam</span></button>
         <button class="nav-btn" data-page="review"><span>🔍 Manual Review</span><span id="nav-review-badge" class="pill hidden">0</span></button>
-        <div class="sb-label" style="padding: 10px 6px 2px;">Insights &amp; Admin</div>
         <button class="nav-btn" data-page="reports"><span>📑 Student Reports</span></button>
         <button class="nav-btn" data-page="analytics"><span>📊 Class Analytics</span></button>
         <button class="nav-btn" data-page="downloads"><span>📥 Export &amp; Downloads</span></button>
@@ -113,15 +70,57 @@
         <button class="nav-btn" data-page="admin"><span>👑 Admin Profile</span></button>
       </nav>
 
+      <div class="sb-divider"></div>
+
+      <div class="sb-section">
+        <div class="sb-label">⚡ AI EVALUATION ENGINE</div>
+        <div class="radio-group" id="provider-radios">
+          <label class="radio-opt">
+            <input type="radio" name="ai_provider" value="Anthropic Claude" checked />
+            <span>🔴 Anthropic Claude</span>
+          </label>
+          <label class="radio-opt">
+            <input type="radio" name="ai_provider" value="Google Gemini" />
+            <span>🟢 Google Gemini</span>
+          </label>
+        </div>
+
+        <div class="sb-label" id="api-key-label" style="margin-top:6px;">🔴 CLAUDE API KEY</div>
+        <div class="pw-wrap">
+          <input id="api-key-input" type="password" placeholder="sk-ant-..." />
+          <button type="button" id="btn-toggle-key" class="eye-btn" title="Show/Hide Key">👁️</button>
+        </div>
+
+        <div class="btn-row">
+          <button id="btn-save-key" class="btn btn-sm flex-1">💾 Save Key</button>
+          <button id="btn-clear-key" class="btn btn-sm flex-1">🗑️ Clear</button>
+        </div>
+        <div id="key-status-caption" class="muted tiny"></div>
+
+        <div class="sb-label" style="margin-top:6px;">Model</div>
+        <select id="model-select"></select>
+        <button id="btn-test-ai" class="btn btn-sm full-width">🔌 Test Connection</button>
+        <div id="ai-test-msg" class="tiny"></div>
+      </div>
+
+      <div class="sb-divider"></div>
+
+      <div class="user-pill">
+        <div class="user-info">
+          <strong id="sb-user-name">Faculty</strong>
+          <span id="sb-user-role" class="badge">faculty</span>
+        </div>
+        <button id="btn-logout" class="btn btn-sm">Logout</button>
+      </div>
+
       <div class="sb-footer">
-        <span class="status-chip"><span class="dot-green"></span> <strong id="sb-db-backend">PostgreSQL</strong></span>
-        <span>ID: <code id="sb-session-id">—</code></span>
+        <span>DB: <strong id="sb-db-backend">PostgreSQL</strong></span>
+        <span>Session: <code id="sb-session-id">—</code></span>
       </div>
     </aside>
 
     <main class="main-content">
       <div id="global-toast" class="toast hidden"></div>
-      <div id="topbar-context" class="topbar"></div>
       <div id="page-container" class="page-fade"></div>
     </main>
   </div>

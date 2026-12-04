@@ -111,10 +111,16 @@ function updateKeyStatusCaption() {
   const isClaude = state.provider === "Anthropic Claude";
   const saved = isClaude ? state.keys.claude_saved : state.keys.gemini_saved;
   const ready = isClaude ? state.keys.claude_ready : state.keys.gemini_ready;
+  const lbl = $("api-key-label");
+  if (lbl) lbl.textContent = isClaude ? "🔴 CLAUDE API KEY" : "🟢 GEMINI API KEY";
+  const inp = $("api-key-input");
+  if (inp) inp.placeholder = isClaude ? "sk-ant-..." : "AIzaSy...";
   const el = $("key-status-caption");
-  if (saved) el.textContent = `✓ ${isClaude ? "Claude" : "Gemini"} key saved in database`;
-  else if (ready) el.textContent = `✓ Key configured on server`;
-  else el.textContent = "Enter or save an API key above";
+  if (el) {
+    if (saved) el.textContent = `✓ ${isClaude ? "Claude" : "Gemini"} key saved`;
+    else if (ready) el.textContent = `✓ Key configured on server`;
+    else el.textContent = "Enter or save an API key above";
+  }
 }
 
 async function refreshModels() {
@@ -126,11 +132,13 @@ async function refreshModels() {
     });
     state.models = data.models || [];
     const sel = $("model-select");
-    sel.innerHTML = state.models.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
-    if (state.models.length && !state.models.includes(state.selectedModel)) {
-      state.selectedModel = state.models[0];
+    if (sel) {
+      sel.innerHTML = state.models.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+      if (state.models.length && !state.models.includes(state.selectedModel)) {
+        state.selectedModel = state.models[0];
+      }
+      sel.value = state.selectedModel;
     }
-    sel.value = state.selectedModel;
   } catch (_) {}
 }
 
@@ -155,12 +163,15 @@ async function loadSessions(preferredId = null) {
       : state.sessions[0].session_id;
   state.activeSessionId = target;
 
-  const sel = $("session-select");
-  sel.innerHTML = state.sessions
-    .map((s) => `<option value="${esc(s.session_id)}">${esc(s.exam_title || "Exam")} (${esc(s.session_id)})</option>`)
-    .join("");
-  sel.value = state.activeSessionId;
-  $("sb-session-id").textContent = state.activeSessionId;
+  const sel = $("db-session-select");
+  if (sel) {
+    sel.innerHTML = state.sessions
+      .map((s) => `<option value="${esc(s.session_id)}">${esc(s.exam_title || "Exam")} (${esc(s.session_id)})</option>`)
+      .join("");
+    sel.value = state.activeSessionId;
+  }
+  const sbSid = $("sb-session-id");
+  if (sbSid) sbSid.textContent = state.activeSessionId;
 
   await loadSessionDetail();
 }
@@ -176,11 +187,13 @@ async function loadSessionDetail() {
     }
   }
   const badge = $("nav-review-badge");
-  if (reviewCount > 0) {
-    badge.textContent = String(reviewCount);
-    badge.classList.remove("hidden");
-  } else {
-    badge.classList.add("hidden");
+  if (badge) {
+    if (reviewCount > 0) {
+      badge.textContent = String(reviewCount);
+      badge.classList.remove("hidden");
+    } else {
+      badge.classList.add("hidden");
+    }
   }
 }
 
@@ -231,39 +244,25 @@ $("btn-logout").addEventListener("click", async () => {
   location.reload();
 });
 
-$("session-select").addEventListener("change", async (e) => {
-  state.activeSessionId = e.target.value;
-  $("sb-session-id").textContent = state.activeSessionId;
-  state.selectedStudentIdx = 0;
-  await loadSessionDetail();
-  renderPage();
-});
-
-$("btn-new-session").addEventListener("click", async () => {
-  const title = prompt("Exam Title:", "Midterm Examination") || "New Examination";
-  const res = await api("/api/sessions", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ exam_title: title }),
+const _provRadios = $("provider-radios");
+if (_provRadios) {
+  _provRadios.addEventListener("change", async (e) => {
+    if (e.target && e.target.name === "ai_provider") {
+      state.provider = e.target.value;
+      $("api-key-input").value = state.apiKeysByProvider[state.provider] || "";
+      updateKeyStatusCaption();
+      await refreshModels();
+    }
   });
-  await loadSessions(res.session_id);
-  renderPage();
-});
+}
 
-$("btn-del-session").addEventListener("click", async () => {
-  if (!state.activeSessionId || !confirm("Delete this exam session and all its files/reports?")) return;
-  await api(`/api/sessions/${state.activeSessionId}`, { method: "DELETE" });
-  state.activeSessionId = null;
-  await loadSessions();
-  renderPage();
-});
-
-$("provider-select").addEventListener("change", async (e) => {
-  state.provider = e.target.value;
-  $("api-key-input").value = state.apiKeysByProvider[state.provider] || "";
-  updateKeyStatusCaption();
-  await refreshModels();
-});
+const _toggleKeyBtn = $("btn-toggle-key");
+if (_toggleKeyBtn) {
+  _toggleKeyBtn.addEventListener("click", () => {
+    const inp = $("api-key-input");
+    if (inp) inp.type = inp.type === "password" ? "text" : "password";
+  });
+}
 
 $("api-key-input").addEventListener("input", (e) => {
   state.apiKeysByProvider[state.provider] = e.target.value;
@@ -347,33 +346,9 @@ function navigateTo(page) {
 
 // ─── Page Router ─────────────────────────────────────────────────────────────
 
-function renderTopbar() {
-  const bar = $("topbar-context");
-  if (!bar) return;
-  const d = state.sessionDetail || {};
-  const meta = d.meta || {};
-  const sheetsCount = (d.answer_sheets || []).length;
-  const hasRubric = Boolean(d.parsed_rubric);
-  const gradedCount = (d.grading_session?.student_results || []).length;
-  const title = meta.exam_title || d.parsed_rubric?.exam_title || "Untitled Examination";
-  bar.innerHTML = `
-    <div class="topbar-title">
-      <span>📝 ${esc(title)}</span>
-      <code>${esc(state.activeSessionId || "—")}</code>
-    </div>
-    <div class="topbar-chips">
-      <span class="chip ${sheetsCount ? "chip-ok" : ""}">📄 ${sheetsCount} Sheet(s)</span>
-      <span class="chip ${hasRubric ? "chip-ok" : ""}">${hasRubric ? "📋 Rubric Ready ✓" : "📋 Rubric Pending"}</span>
-      <span class="chip ${gradedCount ? "chip-red" : ""}">⚡ ${gradedCount} Graded</span>
-      <span class="chip">🤖 ${esc(state.selectedModel || state.provider)}</span>
-    </div>
-  `;
-}
-
 function renderPage() {
   state.charts.forEach((c) => c.destroy());
   state.charts = [];
-  renderTopbar();
   const container = $("page-container");
   if (container) {
     container.classList.remove("page-fade");
@@ -400,23 +375,51 @@ function renderUploadPage() {
   const qp = d.question_paper_file;
   const rub = d.rubric_file;
   const parsed = d.parsed_rubric;
+  const savedCount = state.sessions.length;
 
   $("page-container").innerHTML = `
     <div class="page-header">
       <h1>📤 Upload Examination Documents</h1>
-      <div class="muted">Upload student PDFs, official question paper, and marking scheme / rubric (<code>.pdf</code> or <code>.docx</code>).</div>
+      <div class="muted">Upload scanned student answer sheets (.pdf), official question paper (.pdf / .docx), and examination grading rubric scheme (.docx / .pdf).</div>
     </div>
+
+    <details class="db-expander">
+      <summary>🗄️ Database Records &amp; Past Exams (${savedCount} saved)</summary>
+      <div class="db-expander-body">
+        <div class="btn-row">
+          <div style="flex:1; min-width:240px;">
+            <select id="db-session-select">
+              ${state.sessions.map((s) => `<option value="${esc(s.session_id)}" ${s.session_id === state.activeSessionId ? "selected" : ""}>${esc(s.exam_title || "Exam")} (${esc(s.session_id)})</option>`).join("")}
+            </select>
+          </div>
+          <button id="db-new-session" class="btn btn-sm">+ New Exam</button>
+          <button id="db-del-session" class="btn btn-sm">🗑️ Delete Exam</button>
+        </div>
+      </div>
+    </details>
+
     <div class="grid-3">
-      <div class="card">
-        <h3>📄 Answer Sheets (PDF)</h3>
-        <input id="up-sheets" type="file" accept=".pdf" multiple />
+      <!-- Column 1: Answer Sheets -->
+      <div>
+        <div class="glass-top-card">
+          <h3>📄 Answer Sheets</h3>
+          <p>Upload PDF files — one per student</p>
+        </div>
+        <div class="dropzone" id="dz-sheets">
+          <div class="dropzone-title">Drag and drop student PDFs here</div>
+          <div class="dropzone-bar">
+            <button type="button" class="btn btn-sm" id="btn-pick-sheets">⬆️ Upload</button>
+            <span class="dropzone-meta">Multiple files &bull; PDF</span>
+          </div>
+          <input id="up-sheets" type="file" accept=".pdf" multiple class="hidden" />
+        </div>
         <div id="up-sheets-progress" class="tiny muted"></div>
-        <div id="sheet-list">
+        <div id="sheet-list" style="margin-top:8px;">
           ${sheets.map((f) => `
             <div class="file-item">
               <div><strong>${esc(f.name)}</strong> <span class="muted">(${(f.size/1024).toFixed(1)} KB)</span></div>
               <div class="btn-row">
-                <select class="btn-sm rot-sel" data-name="${esc(f.name)}" style="width:78px">
+                <select class="btn-sm rot-sel" data-name="${esc(f.name)}" style="width:72px">
                   <option value="0">0°</option><option value="90">90°</option>
                   <option value="180">180°</option><option value="270">270°</option>
                 </select>
@@ -424,30 +427,85 @@ function renderUploadPage() {
                 <button class="btn btn-sm btn-del-file" data-type="answer_sheet" data-name="${esc(f.name)}">🗑️</button>
               </div>
             </div>
-          `).join("") || `<p class="muted">No answer sheets uploaded yet.</p>`}
+          `).join("")}
         </div>
         <div id="ocr-preview-box" class="alert hidden" style="margin-top:10px; white-space:pre-wrap;"></div>
       </div>
 
-      <div class="card">
-        <h3>📑 Question Paper</h3>
-        <input id="up-qp" type="file" accept=".pdf,.docx" />
+      <!-- Column 2: Question Paper -->
+      <div>
+        <div class="glass-top-card">
+          <h3>📑 Question Paper</h3>
+          <p>Upload exam paper (.pdf or .docx)</p>
+        </div>
+        <div class="dropzone" id="dz-qp">
+          <div class="dropzone-title">Drag and drop question paper here</div>
+          <div class="dropzone-bar">
+            <button type="button" class="btn btn-sm" id="btn-pick-qp">⬆️ Upload</button>
+            <span class="dropzone-meta">PDF, DOCX</span>
+          </div>
+          <input id="up-qp" type="file" accept=".pdf,.docx" class="hidden" />
+        </div>
         ${qp ? `<div class="file-item"><span>✅ ${esc(qp.name)} (${(qp.size/1024).toFixed(1)} KB)</span>
-          <button class="btn btn-sm btn-del-file" data-type="question_paper" data-name="${esc(qp.name)}">🗑️</button></div>` : `<p class="muted">Optional — helps match exact questions & options.</p>`}
+          <button class="btn btn-sm btn-del-file" data-type="question_paper" data-name="${esc(qp.name)}">🗑️</button></div>` : `
+          <div class="eval-tip">
+            💡 <strong>Evaluation Tip:</strong> Uploading the Question Paper gives the AI the exact questions, options, and sub-parts to evaluate student answers with highest accuracy.
+          </div>
+        `}
       </div>
 
-      <div class="card">
-        <h3>📋 Rubric / Marking Scheme</h3>
-        <input id="up-rubric" type="file" accept=".pdf,.docx" />
+      <!-- Column 3: Rubric Document -->
+      <div>
+        <div class="glass-top-card">
+          <h3>📋 Rubric Document</h3>
+          <p>Upload marking scheme (.docx or .pdf)</p>
+        </div>
+        <div class="dropzone" id="dz-rubric">
+          <div class="dropzone-title">Drag and drop rubric here</div>
+          <div class="dropzone-bar">
+            <button type="button" class="btn btn-sm" id="btn-pick-rubric">⬆️ Upload</button>
+            <span class="dropzone-meta">DOCX, PDF</span>
+          </div>
+          <input id="up-rubric" type="file" accept=".pdf,.docx" class="hidden" />
+        </div>
         ${rub ? `<div class="file-item"><span>✅ ${esc(rub.name)} (${(rub.size/1024).toFixed(1)} KB)</span>
-          <button class="btn btn-sm btn-del-file" data-type="rubric" data-name="${esc(rub.name)}">🗑️</button></div>` : `<p class="muted">Upload .docx/.pdf rubric (or synthesize from Question Paper).</p>`}
+          <button class="btn btn-sm btn-del-file" data-type="rubric" data-name="${esc(rub.name)}">🗑️</button></div>` : ""}
         ${parsed ? `<div class="alert alert-ok" style="margin-top:10px;">Active: <strong>${esc(parsed.exam_title)}</strong> — ${parsed.questions.length} Qs (${parsed.total_marks} marks)</div>` : ""}
       </div>
     </div>
 
-    <button id="btn-parse-rubric" class="btn btn-primary">⚙️ Parse Rubric & Question Paper</button>
-    <div id="parse-status" class="tiny muted" style="margin-top:8px;"></div>
+    <div style="margin-top:22px;">
+      <button id="btn-parse-rubric" class="btn btn-primary" style="min-width:290px;">⚙️ Parse Rubric &amp; Question Paper</button>
+      <div id="parse-status" class="tiny muted" style="margin-top:8px;"></div>
+    </div>
   `;
+
+  $("db-session-select").addEventListener("change", async (e) => {
+    state.activeSessionId = e.target.value;
+    if ($("sb-session-id")) $("sb-session-id").textContent = state.activeSessionId;
+    state.selectedStudentIdx = 0;
+    await loadSessionDetail();
+    renderUploadPage();
+  });
+
+  $("db-new-session").addEventListener("click", async () => {
+    const title = prompt("Exam Title:", "Midterm Examination") || "New Examination";
+    const res = await api("/api/sessions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ exam_title: title }),
+    });
+    await loadSessions(res.session_id);
+    renderUploadPage();
+  });
+
+  $("db-del-session").addEventListener("click", async () => {
+    if (!state.activeSessionId || !confirm("Delete this exam session and all its files/reports?")) return;
+    await api(`/api/sessions/${state.activeSessionId}`, { method: "DELETE" });
+    state.activeSessionId = null;
+    await loadSessions();
+    renderUploadPage();
+  });
 
   async function uploadSingleFile(file, fileType) {
     const fd = new FormData();
@@ -456,38 +514,46 @@ function renderUploadPage() {
     return api(`/api/sessions/${state.activeSessionId}/files`, { method: "POST", body: fd });
   }
 
-  $("up-sheets").addEventListener("change", async (e) => {
-    const files = Array.from(e.target.files || []);
-    for (let i = 0; i < files.length; i++) {
-      $("up-sheets-progress").textContent = `Uploading ${i + 1}/${files.length}: ${files[i].name}...`;
-      try { await uploadSingleFile(files[i], "answer_sheet"); } catch (err) { toast(err.message, "error"); }
+  async function handleFiles(files, fileType) {
+    if (!files || !files.length) return;
+    if (fileType === "answer_sheet") {
+      for (let i = 0; i < files.length; i++) {
+        $("up-sheets-progress").textContent = `Uploading ${i + 1}/${files.length}: ${files[i].name}...`;
+        try { await uploadSingleFile(files[i], "answer_sheet"); } catch (err) { toast(err.message, "error"); }
+      }
+      await loadSessionDetail();
+      renderUploadPage();
+      toast(`Uploaded ${files.length} answer sheet(s).`);
+    } else {
+      try {
+        await uploadSingleFile(files[0], fileType);
+        await loadSessionDetail();
+        renderUploadPage();
+        toast(`${fileType === "question_paper" ? "Question paper" : "Rubric"} uploaded.`);
+      } catch (err) { toast(err.message, "error"); }
     }
-    await loadSessionDetail();
-    renderUploadPage();
-    toast(`Uploaded ${files.length} answer sheet(s).`);
-  });
+  }
 
-  $("up-qp").addEventListener("change", async (e) => {
-    const f = e.target.files?.[0];
-    if (!f) return;
-    try {
-      await uploadSingleFile(f, "question_paper");
-      await loadSessionDetail();
-      renderUploadPage();
-      toast("Question paper uploaded.");
-    } catch (err) { toast(err.message, "error"); }
-  });
+  function wireDropzone(dzId, btnId, inputId, fileType) {
+    const dz = $(dzId);
+    const btn = $(btnId);
+    const inp = $(inputId);
+    if (btn && inp) btn.addEventListener("click", () => inp.click());
+    if (inp) inp.addEventListener("change", (e) => handleFiles(Array.from(e.target.files || []), fileType));
+    if (dz) {
+      dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("drag-over"); });
+      dz.addEventListener("dragleave", () => dz.classList.remove("drag-over"));
+      dz.addEventListener("drop", (e) => {
+        e.preventDefault();
+        dz.classList.remove("drag-over");
+        handleFiles(Array.from(e.dataTransfer?.files || []), fileType);
+      });
+    }
+  }
 
-  $("up-rubric").addEventListener("change", async (e) => {
-    const f = e.target.files?.[0];
-    if (!f) return;
-    try {
-      await uploadSingleFile(f, "rubric");
-      await loadSessionDetail();
-      renderUploadPage();
-      toast("Rubric uploaded.");
-    } catch (err) { toast(err.message, "error"); }
-  });
+  wireDropzone("dz-sheets", "btn-pick-sheets", "up-sheets", "answer_sheet");
+  wireDropzone("dz-qp", "btn-pick-qp", "up-qp", "question_paper");
+  wireDropzone("dz-rubric", "btn-pick-rubric", "up-rubric", "rubric");
 
   document.querySelectorAll(".rot-sel").forEach((s) => {
     s.value = String(state.rotations[s.dataset.name] || 0);
