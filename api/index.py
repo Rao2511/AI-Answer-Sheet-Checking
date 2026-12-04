@@ -45,7 +45,7 @@ try:
         count_users,
         create_user,
         list_users,
-        reset_user_password,
+        update_user_password,
         set_user_active,
         set_user_role,
     )
@@ -391,7 +391,7 @@ def admin_update_user(username: str, req: AdminUpdateUserReq, user: Dict[str, An
         if req.role is not None:
             set_user_role(username, req.role)
         if req.new_password:
-            reset_user_password(username, req.new_password)
+            update_user_password(username, req.new_password)
         return {"ok": True}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
