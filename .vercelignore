@@ -1,0 +1,14 @@
+.git
+data
+tests
+ui
+app.py
+Dockerfile
+Procfile
+requirements-streamlit.txt
+.streamlit
+*.md
+__pycache__
+*.pyc
+.env
+.env.*

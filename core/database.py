@@ -25,7 +25,11 @@ from core.models import ExamRubric, GradedQuestion, GradingSession, StudentGradi
 
 # ─── Database Path & Backend Configuration ───────────────────────────────────
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA_DIR = os.path.join(BASE_DIR, "data")
+DATA_DIR = (
+    "/tmp/answer_sheet_grader_data"
+    if os.getenv("VERCEL")
+    else os.path.join(BASE_DIR, "data")
+)
 DB_PATH = os.path.join(DATA_DIR, "grader.db")
 
 _DB_INITIALIZED_KEY: Optional[str] = None
@@ -54,8 +58,9 @@ def get_database_backend() -> str:
 
 
 def _ensure_data_dir():
-    if not os.path.exists(DATA_DIR):
-        os.makedirs(DATA_DIR, exist_ok=True)
+    db_dir = os.path.dirname(DB_PATH) or DATA_DIR
+    if not os.path.exists(db_dir):
+        os.makedirs(db_dir, exist_ok=True)
 
 
 def _adapt_sql(sql: str, pg: bool) -> str:

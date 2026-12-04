@@ -1,0 +1,899 @@
+"""
+FastAPI backend entry point for Vercel Serverless deployment.
+Exposes all Answer Sheet Grader core capabilities over REST endpoints.
+"""
+import base64
+import hashlib
+import hmac
+import io
+import json
+import os
+import secrets
+import sys
+import time
+import uuid
+import zipfile
+from typing import Any, Dict, List, Optional
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
+
+from fastapi import Cookie, Depends, FastAPI, File, Form, HTTPException, Response, UploadFile
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel
+
+from core.ai_client import (
+    CLAUDE_MODELS,
+    GEMINI_DEFAULT_MODELS,
+    get_available_models,
+    is_claude_key,
+    test_api_connection,
+)
+from core.auth import (
+    authenticate_user,
+    count_users,
+    create_user,
+    list_users,
+    reset_user_password,
+    set_user_active,
+    set_user_role,
+)
+from core.database import (
+    delete_all_student_evaluations,
+    delete_file,
+    delete_saved_api_key,
+    delete_session,
+    delete_student_evaluation,
+    delete_student_evaluation_by_file,
+    get_database_backend,
+    get_database_stats,
+    get_files_for_session,
+    get_review_log,
+    get_saved_api_key,
+    get_setting,
+    init_db,
+    list_all_sessions,
+    load_full_session,
+    save_api_key,
+    save_file,
+    save_or_update_session,
+    save_setting,
+    save_student_evaluation,
+    update_question_override,
+)
+from core.evaluation import ai_marks_dataframe, compare, load_teacher_csv
+from core.grading_engine import grade_student_exam, question_paper_is_truncated
+from core.handwriting_ocr import transcribe_handwritten_sheet
+from core.models import ExamRubric, GradingSession
+from core.pdf_annotator import annotate_graded_pdf, find_source_pdf
+from core.pdf_processor import render_pdf_pages
+from core.report_generator import generate_report_bytes, generate_student_report_card_pdf
+from core.rubric_parser import extract_text_from_file_bytes, parse_rubric_document
+from core.scoring import apply_choice_rules, rubric_warnings
+
+app = FastAPI(title="Answer Sheet Grader API", version="2.1")
+
+_COOKIE_NAME = "grader_auth_token"
+_EPHEMERAL_SECRET = secrets.token_hex(32)
+
+
+def _signing_secret() -> str:
+    env_sec = (os.getenv("APP_AUTH_SECRET") or os.getenv("APP_PASSWORD") or "").strip()
+    if env_sec:
+        return env_sec
+    try:
+        stored = get_setting("vercel_auth_signing_secret")
+        if stored:
+            return stored
+        fresh = secrets.token_hex(32)
+        save_setting("vercel_auth_signing_secret", fresh)
+        return fresh
+    except Exception:
+        return _EPHEMERAL_SECRET
+
+
+def _sign_token(payload: Dict[str, Any]) -> str:
+    raw = base64.urlsafe_b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+    sig = hmac.new(_signing_secret().encode("utf-8"), raw.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{raw}.{sig}"
+
+
+def _verify_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not token or "." not in token:
+        return None
+    try:
+        raw, sig = token.rsplit(".", 1)
+        expected = hmac.new(_signing_secret().encode("utf-8"), raw.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected):
+            return None
+        data = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8"))
+        if data.get("exp", 0) < time.time():
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _current_user(grader_auth_token: Optional[str] = Cookie(default=None)) -> Dict[str, Any]:
+    init_db()
+    if os.getenv("ALLOW_NO_PASSWORD", "").strip() == "1":
+        return {"username": "local", "full_name": "Local Faculty", "role": "admin"}
+
+    user = _verify_token(grader_auth_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    return user
+
+
+def _resolve_api_key(provider: str, provided_key: str = "", username: str = "") -> str:
+    if (provided_key or "").strip():
+        return provided_key.strip()
+    saved = get_saved_api_key(provider, username)
+    if saved:
+        return saved
+    if is_claude_key("", provider):
+        return (os.getenv("ANTHROPIC_API_KEY") or "").strip()
+    return (os.getenv("GEMINI_API_KEY") or "").strip()
+
+
+# ─── Request Models ──────────────────────────────────────────────────────────
+
+class LoginReq(BaseModel):
+    username: str = ""
+    password: str
+
+
+class SetupAdminReq(BaseModel):
+    username: str
+    full_name: str
+    email: str = ""
+    password: str
+
+
+class AdminCreateUserReq(BaseModel):
+    username: str
+    full_name: str
+    email: str = ""
+    password: str
+    role: str = "faculty"
+
+
+class AdminUpdateUserReq(BaseModel):
+    is_active: Optional[bool] = None
+    role: Optional[str] = None
+    new_password: Optional[str] = None
+
+
+class SaveKeyReq(BaseModel):
+    provider: str
+    api_key: str
+
+
+class ModelsReq(BaseModel):
+    provider: str
+    api_key: str = ""
+    workspace_id: str = ""
+
+
+class TestAIReq(BaseModel):
+    provider: str
+    api_key: str = ""
+    model_name: Optional[str] = None
+    workspace_id: str = ""
+
+
+class CreateSessionReq(BaseModel):
+    exam_title: str = "New Examination"
+
+
+class ParseRubricReq(BaseModel):
+    provider: str = "Anthropic Claude"
+    api_key: str = ""
+    model_name: Optional[str] = None
+    workspace_id: str = ""
+
+
+class GradeStudentReq(BaseModel):
+    filename: str
+    provider: str = "Anthropic Claude"
+    api_key: str = ""
+    model_name: Optional[str] = None
+    workspace_id: str = ""
+    rotation_offset: int = 0
+    exam_total_marks: Optional[float] = None
+
+
+class RecalcTotalReq(BaseModel):
+    total_marks: float
+
+
+class ReviewReq(BaseModel):
+    student_name_or_id: str
+    question_number: str
+    new_marks: float
+    note: str = ""
+    action: str = "override"
+
+
+# ─── Health & Auth ───────────────────────────────────────────────────────────
+
+@app.get("/api/health")
+def health():
+    init_db()
+    return {"ok": True, "backend": get_database_backend(), "vercel": bool(os.getenv("VERCEL"))}
+
+
+@app.get("/api/auth/me")
+def auth_me(grader_auth_token: Optional[str] = Cookie(default=None)):
+    init_db()
+    stats = get_database_stats()
+    allow_no_pw = os.getenv("ALLOW_NO_PASSWORD", "").strip() == "1"
+    app_pw_enabled = bool((os.getenv("APP_PASSWORD") or "").strip())
+    has_users = count_users() > 0
+
+    user = _verify_token(grader_auth_token)
+    if allow_no_pw and not user:
+        user = {"username": "local", "full_name": "Local Faculty", "role": "admin"}
+
+    uname = user.get("username", "") if user else ""
+    claude_saved = bool(get_saved_api_key("Anthropic Claude", uname)) if user else False
+    gemini_saved = bool(get_saved_api_key("Google Gemini", uname)) if user else False
+    claude_ready = bool(_resolve_api_key("Anthropic Claude", "", uname)) if user else False
+    gemini_ready = bool(_resolve_api_key("Google Gemini", "", uname)) if user else False
+
+    return {
+        "authenticated": bool(user),
+        "user": user,
+        "needs_setup": (not has_users) and (not app_pw_enabled) and (not allow_no_pw),
+        "has_users": has_users,
+        "app_password_enabled": app_pw_enabled,
+        "backend": stats["backend"],
+        "stats": stats,
+        "keys": {
+            "claude_saved": claude_saved,
+            "gemini_saved": gemini_saved,
+            "claude_ready": claude_ready,
+            "gemini_ready": gemini_ready,
+        },
+    }
+
+
+@app.post("/api/auth/setup-admin")
+def setup_admin(req: SetupAdminReq, response: Response):
+    init_db()
+    if count_users() > 0:
+        raise HTTPException(status_code=400, detail="Admin account already exists. Please sign in.")
+    try:
+        profile = create_user(
+            username=req.username,
+            password=req.password,
+            full_name=req.full_name,
+            email=req.email,
+            role="admin",
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    token = _sign_token({
+        "username": profile["username"],
+        "full_name": profile["full_name"],
+        "role": "admin",
+        "exp": int(time.time()) + 86400 * 7,
+    })
+    response.set_cookie(
+        key=_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=bool(os.getenv("VERCEL")),
+        max_age=86400 * 7,
+    )
+    return {"user": profile}
+
+
+@app.post("/api/auth/login")
+def login(req: LoginReq, response: Response):
+    init_db()
+    app_pw = (os.getenv("APP_PASSWORD") or "").strip()
+    user_profile = None
+
+    if req.username.strip():
+        user_profile = authenticate_user(req.username.strip(), req.password)
+    if not user_profile and app_pw and hmac.compare_digest(req.password or "", app_pw):
+        user_profile = {
+            "username": (req.username or "faculty").strip() or "faculty",
+            "full_name": (req.username or "Faculty Evaluator").strip() or "Faculty Evaluator",
+            "role": "admin",
+        }
+    if not user_profile:
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+
+    token = _sign_token({
+        "username": user_profile["username"],
+        "full_name": user_profile.get("full_name", user_profile["username"]),
+        "role": user_profile.get("role", "faculty"),
+        "exp": int(time.time()) + 86400 * 7,
+    })
+    response.set_cookie(
+        key=_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=bool(os.getenv("VERCEL")),
+        max_age=86400 * 7,
+    )
+    return {"user": user_profile}
+
+
+@app.post("/api/auth/logout")
+def logout(response: Response):
+    response.delete_cookie(_COOKIE_NAME)
+    return {"ok": True}
+
+
+# ─── Admin Users ─────────────────────────────────────────────────────────────
+
+def _require_admin(user: Dict[str, Any] = Depends(_current_user)) -> Dict[str, Any]:
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Admin role required.")
+    return user
+
+
+@app.get("/api/admin/users")
+def admin_list_users(user: Dict[str, Any] = Depends(_require_admin)):
+    return {"users": list_users()}
+
+
+@app.post("/api/admin/users")
+def admin_create_user(req: AdminCreateUserReq, user: Dict[str, Any] = Depends(_require_admin)):
+    try:
+        created = create_user(
+            username=req.username,
+            password=req.password,
+            full_name=req.full_name,
+            email=req.email,
+            role=req.role,
+        )
+        return {"user": created}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.patch("/api/admin/users/{username}")
+def admin_update_user(username: str, req: AdminUpdateUserReq, user: Dict[str, Any] = Depends(_require_admin)):
+    try:
+        if req.is_active is not None:
+            set_user_active(username, req.is_active)
+        if req.role is not None:
+            set_user_role(username, req.role)
+        if req.new_password:
+            reset_user_password(username, req.new_password)
+        return {"ok": True}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+# ─── API Key Persistence & AI Model Discovery ────────────────────────────────
+
+@app.post("/api/settings/api-key")
+def save_user_api_key(req: SaveKeyReq, user: Dict[str, Any] = Depends(_current_user)):
+    try:
+        save_api_key(req.provider, req.api_key, user["username"])
+        return {"ok": True}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/api/settings/api-key/{provider_slug}")
+def clear_user_api_key(provider_slug: str, user: Dict[str, Any] = Depends(_current_user)):
+    prov = "Anthropic Claude" if "claude" in provider_slug.lower() else "Google Gemini"
+    delete_saved_api_key(prov, user["username"])
+    return {"ok": True}
+
+
+@app.post("/api/ai/models")
+def list_ai_models(req: ModelsReq, user: Dict[str, Any] = Depends(_current_user)):
+    key = _resolve_api_key(req.provider, req.api_key, user["username"])
+    if not key:
+        defaults = CLAUDE_MODELS if is_claude_key("", req.provider) else GEMINI_DEFAULT_MODELS
+        return {"models": defaults, "has_key": False}
+    models = get_available_models(key, provider=req.provider, workspace_id=req.workspace_id)
+    return {"models": models, "has_key": True}
+
+
+@app.post("/api/ai/test")
+def test_ai(req: TestAIReq, user: Dict[str, Any] = Depends(_current_user)):
+    key = _resolve_api_key(req.provider, req.api_key, user["username"])
+    if not key:
+        raise HTTPException(status_code=400, detail="API key is empty. Enter or save an API key first.")
+    ok, msg, models = test_api_connection(
+        api_key=key,
+        model_name=req.model_name,
+        workspace_id=req.workspace_id,
+        provider=req.provider,
+    )
+    return {"ok": ok, "message": msg, "models": models}
+
+
+# ─── Sessions & Files ────────────────────────────────────────────────────────
+
+@app.get("/api/sessions")
+def get_sessions(user: Dict[str, Any] = Depends(_current_user)):
+    return {"sessions": list_all_sessions(), "stats": get_database_stats()}
+
+
+@app.post("/api/sessions")
+def create_session(req: CreateSessionReq, user: Dict[str, Any] = Depends(_current_user)):
+    sid = str(uuid.uuid4())[:8]
+    save_or_update_session(sid, exam_title=req.exam_title or "New Examination", status="draft")
+    return {"session_id": sid}
+
+
+@app.get("/api/sessions/{session_id}")
+def get_session_detail(session_id: str, user: Dict[str, Any] = Depends(_current_user)):
+    bundle = load_full_session(session_id)
+    if not bundle:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    rubric: Optional[ExamRubric] = bundle.get("parsed_rubric")
+    gs: Optional[GradingSession] = bundle.get("grading_session")
+    return {
+        "session_id": session_id,
+        "meta": bundle["meta"],
+        "answer_sheets": [
+            {"name": f.name, "size": f.size} for f in bundle.get("answer_sheets", [])
+        ],
+        "question_paper_file": (
+            {"name": bundle["question_paper_file"].name, "size": bundle["question_paper_file"].size}
+            if bundle.get("question_paper_file")
+            else None
+        ),
+        "rubric_file": (
+            {"name": bundle["rubric_file"].name, "size": bundle["rubric_file"].size}
+            if bundle.get("rubric_file")
+            else None
+        ),
+        "parsed_rubric": rubric.model_dump(mode="json") if rubric else None,
+        "rubric_warnings": rubric_warnings(rubric) if rubric else [],
+        "qp_truncated": question_paper_is_truncated(rubric) if rubric else False,
+        "grading_session": gs.model_dump(mode="json") if gs else None,
+    }
+
+
+@app.delete("/api/sessions/{session_id}")
+def remove_session(session_id: str, user: Dict[str, Any] = Depends(_current_user)):
+    ok = delete_session(session_id)
+    return {"ok": ok}
+
+
+@app.post("/api/sessions/{session_id}/files")
+async def upload_session_file(
+    session_id: str,
+    file_type: str = Form(...),
+    file: UploadFile = File(...),
+    user: Dict[str, Any] = Depends(_current_user),
+):
+    if file_type not in ("answer_sheet", "question_paper", "rubric"):
+        raise HTTPException(status_code=400, detail="Invalid file_type.")
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    save_file(session_id, file_type, file.filename or "document.pdf", raw)
+
+    preview_text = None
+    if file_type == "question_paper":
+        try:
+            preview_text = extract_text_from_file_bytes(raw, file.filename or "qp.pdf")
+            save_or_update_session(
+                session_id,
+                question_paper_filename=file.filename,
+                question_paper_text=preview_text,
+            )
+        except Exception:
+            preview_text = ""
+
+    return {
+        "ok": True,
+        "filename": file.filename,
+        "size": len(raw),
+        "file_type": file_type,
+        "preview_text": (preview_text[:1500] if preview_text else None),
+    }
+
+
+@app.delete("/api/sessions/{session_id}/files/{file_type}/{filename:path}")
+def remove_session_file(
+    session_id: str,
+    file_type: str,
+    filename: str,
+    user: Dict[str, Any] = Depends(_current_user),
+):
+    deleted = delete_file(session_id, file_type, filename)
+    if file_type == "answer_sheet":
+        delete_student_evaluation_by_file(session_id, filename)
+    return {"ok": deleted}
+
+
+@app.post("/api/sessions/{session_id}/files/preview-ocr")
+def preview_sheet_ocr(
+    session_id: str,
+    req: GradeStudentReq,
+    user: Dict[str, Any] = Depends(_current_user),
+):
+    key = _resolve_api_key(req.provider, req.api_key, user["username"])
+    if not key:
+        raise HTTPException(status_code=400, detail="API key is required.")
+    files = get_files_for_session(session_id, "answer_sheet")
+    match = next((f for f in files if f.name == req.filename), None)
+    if not match:
+        raise HTTPException(status_code=404, detail=f"File '{req.filename}' not found.")
+    pages = render_pdf_pages(
+        match.getvalue(), dpi=200, enhance_handwriting=True, rotation_offset=req.rotation_offset
+    )
+    transcript = transcribe_handwritten_sheet(
+        [p.image_bytes for p in pages[:4]],
+        api_key=key,
+        model_name=req.model_name,
+        workspace_id=req.workspace_id,
+        provider=req.provider,
+    )
+    return {"filename": req.filename, "page_count": len(pages), "transcript": transcript}
+
+
+# ─── Rubric Parse & Edit ─────────────────────────────────────────────────────
+
+@app.post("/api/sessions/{session_id}/parse-rubric")
+def parse_session_rubric(
+    session_id: str,
+    req: ParseRubricReq,
+    user: Dict[str, Any] = Depends(_current_user),
+):
+    key = _resolve_api_key(req.provider, req.api_key, user["username"])
+    if not key:
+        raise HTTPException(status_code=400, detail="Please enter or save your AI API Key first.")
+
+    r_files = get_files_for_session(session_id, "rubric")
+    qp_files = get_files_for_session(session_id, "question_paper")
+    if not r_files and not qp_files:
+        raise HTTPException(status_code=400, detail="Upload at least a Question Paper or a Rubric Document first.")
+
+    r_file = r_files[-1] if r_files else None
+    qp_file = qp_files[-1] if qp_files else None
+
+    try:
+        parsed = parse_rubric_document(
+            file_bytes=r_file.getvalue() if r_file else None,
+            filename=r_file.name if r_file else None,
+            api_key=key,
+            model_name=req.model_name,
+            workspace_id=req.workspace_id,
+            provider=req.provider,
+            question_paper_bytes=qp_file.getvalue() if qp_file else None,
+            question_paper_filename=qp_file.name if qp_file else None,
+        )
+        save_or_update_session(
+            session_id=session_id,
+            exam_title=parsed.exam_title or "Examination",
+            subject=parsed.subject,
+            total_marks=parsed.total_marks,
+            instructions=parsed.instructions,
+            rubric=parsed,
+            question_paper_filename=qp_file.name if qp_file else None,
+            question_paper_text=parsed.question_paper_text,
+            rubric_filename=r_file.name if r_file else None,
+            status="parsed",
+        )
+        return {"rubric": parsed.model_dump(mode="json"), "warnings": rubric_warnings(parsed)}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.put("/api/sessions/{session_id}/rubric")
+def update_session_rubric(
+    session_id: str,
+    rubric: ExamRubric,
+    user: Dict[str, Any] = Depends(_current_user),
+):
+    bundle = load_full_session(session_id)
+    if bundle and bundle.get("parsed_rubric") and not rubric.question_paper_text:
+        rubric.question_paper_text = bundle["parsed_rubric"].question_paper_text
+
+    save_or_update_session(
+        session_id=session_id,
+        exam_title=rubric.exam_title or "Examination",
+        subject=rubric.subject,
+        total_marks=float(rubric.total_marks),
+        instructions=rubric.instructions,
+        rubric=rubric,
+        question_paper_text=rubric.question_paper_text,
+        status="parsed",
+    )
+    return {"ok": True, "rubric": rubric.model_dump(mode="json"), "warnings": rubric_warnings(rubric)}
+
+
+# ─── Grading & Student Reports ───────────────────────────────────────────────
+
+@app.post("/api/sessions/{session_id}/grade-student")
+def grade_single_student(
+    session_id: str,
+    req: GradeStudentReq,
+    user: Dict[str, Any] = Depends(_current_user),
+):
+    key = _resolve_api_key(req.provider, req.api_key, user["username"])
+    if not key:
+        raise HTTPException(status_code=400, detail="API key is required.")
+
+    bundle = load_full_session(session_id)
+    if not bundle or not bundle.get("parsed_rubric"):
+        raise HTTPException(status_code=400, detail="Parse a rubric for this session first.")
+    rubric: ExamRubric = bundle["parsed_rubric"]
+    if req.exam_total_marks and float(req.exam_total_marks) > 0:
+        rubric.total_marks = float(req.exam_total_marks)
+
+    sheets = bundle.get("answer_sheets", [])
+    match = next((f for f in sheets if f.name == req.filename), None)
+    if not match:
+        raise HTTPException(status_code=404, detail=f"Answer sheet '{req.filename}' not found in session.")
+
+    label = match.name.rsplit(".", 1)[0].replace("_", " ").strip()
+    try:
+        pages = render_pdf_pages(
+            match.getvalue(),
+            dpi=220,
+            enhance_handwriting=True,
+            rotation_offset=req.rotation_offset,
+            mask_header_band=False,
+        )
+        result = grade_student_exam(
+            page_images=[p.image_bytes for p in pages],
+            rubric=rubric,
+            api_key=key,
+            model_name=req.model_name,
+            workspace_id=req.workspace_id,
+            exam_total_marks=rubric.total_marks,
+            provider=req.provider,
+            pages_per_request=6,
+            attach_images_to_grading=True,
+            grading_passes=1,
+        )
+        result.student_name_or_id = label
+        result.source_filename = match.name
+        save_student_evaluation(session_id, result)
+        save_or_update_session(
+            session_id,
+            exam_title=rubric.exam_title or "Examination",
+            subject=rubric.subject,
+            total_marks=float(rubric.total_marks),
+            instructions=rubric.instructions,
+            rubric=rubric,
+            status="completed",
+        )
+        return {"student": result.model_dump(mode="json")}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/sessions/{session_id}/recalculate-total")
+def recalc_total(
+    session_id: str,
+    req: RecalcTotalReq,
+    user: Dict[str, Any] = Depends(_current_user),
+):
+    bundle = load_full_session(session_id)
+    if not bundle or not bundle.get("parsed_rubric"):
+        raise HTTPException(status_code=404, detail="Session or rubric not found.")
+    rubric: ExamRubric = bundle["parsed_rubric"]
+    rubric.total_marks = float(req.total_marks)
+    save_or_update_session(session_id, total_marks=float(req.total_marks), rubric=rubric)
+
+    gs: Optional[GradingSession] = bundle.get("grading_session")
+    if gs:
+        for res in gs.student_results:
+            res.total_max_marks = float(req.total_marks)
+            res.compute_percentage()
+            save_student_evaluation(session_id, res)
+    return {"ok": True}
+
+
+@app.delete("/api/sessions/{session_id}/students/{student_name_or_id:path}")
+def delete_single_student_report(
+    session_id: str,
+    student_name_or_id: str,
+    source_filename: str = "",
+    user: Dict[str, Any] = Depends(_current_user),
+):
+    ok = delete_student_evaluation(session_id, student_name_or_id, source_filename)
+    return {"ok": ok}
+
+
+@app.delete("/api/sessions/{session_id}/students")
+def delete_all_reports(session_id: str, user: Dict[str, Any] = Depends(_current_user)):
+    ok = delete_all_student_evaluations(session_id)
+    return {"ok": ok}
+
+
+# ─── Manual Review ───────────────────────────────────────────────────────────
+
+@app.post("/api/sessions/{session_id}/review")
+def submit_review(
+    session_id: str,
+    req: ReviewReq,
+    user: Dict[str, Any] = Depends(_current_user),
+):
+    bundle = load_full_session(session_id)
+    if not bundle or not bundle.get("grading_session"):
+        raise HTTPException(status_code=404, detail="Grading session not found.")
+    gs: GradingSession = bundle["grading_session"]
+    student = next((s for s in gs.student_results if s.student_name_or_id == req.student_name_or_id), None)
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found.")
+    q = next((x for x in student.results if str(x.question_number) == str(req.question_number)), None)
+    if not q:
+        raise HTTPException(status_code=404, detail="Question not found.")
+
+    reviewer = user.get("full_name") or user.get("username") or "Faculty"
+    if q.ai_marks is None:
+        q.ai_marks = q.marks_awarded
+    q.marks_awarded = float(req.new_marks)
+    q.is_correct = abs(q.marks_awarded - q.max_marks) < 0.01 and q.max_marks > 0
+    q.manually_reviewed = True
+    q.reviewed_by = reviewer
+    q.review_note = req.note or None
+    q.confidence_score = 1.0
+
+    if gs.exam_rubric and getattr(gs.exam_rubric, "choice_rules", None):
+        apply_choice_rules(gs.exam_rubric, student.results)
+
+    raw_awarded = round(sum(x.marks_awarded for x in student.results if getattr(x, "counted_in_total", True)), 2)
+    if student.total_max_marks > 0:
+        raw_awarded = min(raw_awarded, float(student.total_max_marks))
+    student.total_marks_awarded = raw_awarded
+    student.compute_percentage()
+
+    update_question_override(
+        session_id=session_id,
+        student_name_or_id=student.student_name_or_id,
+        question_number=str(q.question_number),
+        new_marks=float(req.new_marks),
+        reviewed_by=reviewer,
+        note=req.note or None,
+        action=req.action,
+    )
+    save_student_evaluation(session_id, student)
+    return {"ok": True, "student": student.model_dump(mode="json")}
+
+
+@app.get("/api/sessions/{session_id}/review-log")
+def review_log(session_id: str, user: Dict[str, Any] = Depends(_current_user)):
+    return {"logs": get_review_log(session_id)}
+
+
+# ─── Downloads & Reports ─────────────────────────────────────────────────────
+
+def _load_gs_or_404(session_id: str):
+    bundle = load_full_session(session_id)
+    if not bundle or not bundle.get("grading_session"):
+        raise HTTPException(status_code=404, detail="No grading results available.")
+    return bundle
+
+
+@app.get("/api/sessions/{session_id}/download/excel")
+def download_excel(session_id: str, user: Dict[str, Any] = Depends(_current_user)):
+    bundle = _load_gs_or_404(session_id)
+    excel_bytes, _ = generate_report_bytes(bundle["grading_session"])
+    return StreamingResponse(
+        io.BytesIO(excel_bytes),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="grading_report_{session_id}.xlsx"'},
+    )
+
+
+@app.get("/api/sessions/{session_id}/download/csv")
+def download_csv(session_id: str, user: Dict[str, Any] = Depends(_current_user)):
+    bundle = _load_gs_or_404(session_id)
+    _, csv_bytes = generate_report_bytes(bundle["grading_session"])
+    return StreamingResponse(
+        io.BytesIO(csv_bytes),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="grading_report_{session_id}.csv"'},
+    )
+
+
+@app.get("/api/sessions/{session_id}/download/report-card/{student_idx}")
+def download_report_card(session_id: str, student_idx: int, user: Dict[str, Any] = Depends(_current_user)):
+    bundle = _load_gs_or_404(session_id)
+    gs: GradingSession = bundle["grading_session"]
+    if student_idx < 0 or student_idx >= len(gs.student_results):
+        raise HTTPException(status_code=404, detail="Student not found.")
+    student = gs.student_results[student_idx]
+    pdf_bytes = generate_student_report_card_pdf(student, gs.exam_rubric)
+    safe_name = (student.student_name_or_id or f"Student_{student_idx + 1}").replace(" ", "_")
+    return StreamingResponse(
+        io.BytesIO(pdf_bytes),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}_Report_Card.pdf"'},
+    )
+
+
+@app.get("/api/sessions/{session_id}/download/annotated/{student_idx}")
+def download_annotated(session_id: str, student_idx: int, user: Dict[str, Any] = Depends(_current_user)):
+    bundle = _load_gs_or_404(session_id)
+    gs: GradingSession = bundle["grading_session"]
+    if student_idx < 0 or student_idx >= len(gs.student_results):
+        raise HTTPException(status_code=404, detail="Student not found.")
+    student = gs.student_results[student_idx]
+    pdf_map = {f.name: f.getvalue() for f in bundle.get("answer_sheets", [])}
+    src = find_source_pdf(student, pdf_map)
+    if not src:
+        raise HTTPException(status_code=404, detail="Original answer sheet PDF not found.")
+    ann = annotate_graded_pdf(src, student)
+    safe_name = (student.student_name_or_id or f"Student_{student_idx + 1}").replace(" ", "_")
+    return StreamingResponse(
+        io.BytesIO(ann),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}_Graded_Sheet.pdf"'},
+    )
+
+
+@app.get("/api/sessions/{session_id}/download/zip")
+def download_zip(session_id: str, user: Dict[str, Any] = Depends(_current_user)):
+    bundle = _load_gs_or_404(session_id)
+    gs: GradingSession = bundle["grading_session"]
+    excel_bytes, csv_bytes = generate_report_bytes(gs)
+    pdf_map = {f.name: f.getvalue() for f in bundle.get("answer_sheets", [])}
+
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("grading_report.xlsx", excel_bytes)
+        zf.writestr("grading_report.csv", csv_bytes)
+        for idx, st_res in enumerate(gs.student_results):
+            clean = (st_res.student_name_or_id or f"Student_{idx + 1}").replace(" ", "_")
+            try:
+                zf.writestr(f"report_cards/{clean}_Report_Card.pdf", generate_student_report_card_pdf(st_res, gs.exam_rubric))
+            except Exception:
+                pass
+            src = find_source_pdf(st_res, pdf_map)
+            if src:
+                try:
+                    zf.writestr(f"graded_sheets/{clean}_Graded_Sheet.pdf", annotate_graded_pdf(src, st_res))
+                except Exception:
+                    pass
+
+    return StreamingResponse(
+        io.BytesIO(zbuf.getvalue()),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="grading_bundle_{session_id}.zip"'},
+    )
+
+
+# ─── Accuracy Benchmark ──────────────────────────────────────────────────────
+
+@app.post("/api/sessions/{session_id}/accuracy")
+async def check_accuracy(
+    session_id: str,
+    file: UploadFile = File(...),
+    use_original_ai_marks: bool = Form(default=True),
+    user: Dict[str, Any] = Depends(_current_user),
+):
+    bundle = _load_gs_or_404(session_id)
+    raw = await file.read()
+    try:
+        teacher_df = load_teacher_csv(raw)
+        ai_df = ai_marks_dataframe(bundle["grading_session"], use_original_ai_marks=use_original_ai_marks)
+        report = compare(ai_df, teacher_df)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    # Convert DataFrame fields if pandas was active locally
+    worst = report.get("worst")
+    if hasattr(worst, "to_dict"):
+        report["worst"] = worst.to_dict("records")
+    report.pop("merged", None)
+    return JSONResponse(report)

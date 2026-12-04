@@ -3,13 +3,13 @@ Report Generator Module.
 
 Generates Excel and CSV reports for grading sessions.
 """
+import csv
 import io
+import statistics
 import fitz
-import pandas as pd
 from typing import Tuple, Optional
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-from openpyxl.utils.dataframe import dataframe_to_rows
 from core.models import GradingSession, StudentGradingResult, ExamRubric
 
 def generate_excel_report(session: GradingSession, filepath: str) -> None:
@@ -31,72 +31,65 @@ def generate_report_bytes(session: GradingSession) -> Tuple[bytes, bytes]:
     Returns:
         A tuple of (excel_bytes, csv_bytes).
     """
-    # Create DataFrames
-    summary_data = []
-    question_data = []
-    
+    summary_headers = ["Student ID/Name", "Total Score", "Max Score", "Percentage", "Pass/Fail", "Review Flag"]
+    summary_rows = []
+    question_rows = []
+    raw_scores_by_q = {}
     all_questions = set()
-    
+
     for result in session.student_results:
-        # Ensure percentage is computed
         pct = result.percentage
         if pct is None:
             pct = result.compute_percentage()
-            
+
         pass_fail = "Pass" if pct >= 50.0 else "Fail"
         review_flag = "Yes" if result.has_flags() else "No"
         student_id = result.student_name_or_id or "Unknown"
-        
-        summary_data.append({
-            "Student ID/Name": student_id,
-            "Total Score": result.total_marks_awarded,
-            "Max Score": result.total_max_marks,
-            "Percentage": pct,
-            "Pass/Fail": pass_fail,
-            "Review Flag": review_flag
-        })
-        
-        q_row = {"Student ID/Name": student_id}
+
+        summary_rows.append([
+            student_id,
+            result.total_marks_awarded,
+            result.total_max_marks,
+            pct,
+            pass_fail,
+            review_flag,
+        ])
+
+        q_map = {}
         for q_res in result.results:
             q_key = f"Q{q_res.question_number}"
             all_questions.add(q_key)
-            q_row[q_key] = f"{q_res.marks_awarded}/{q_res.max_marks}"
-            q_row[f"{q_key}_raw"] = q_res.marks_awarded
-            
-        q_row["Total"] = result.total_marks_awarded
-        question_data.append(q_row)
+            q_map[q_key] = f"{q_res.marks_awarded}/{q_res.max_marks}"
+            raw_scores_by_q.setdefault(q_key, []).append(float(q_res.marks_awarded))
 
-    df_summary = pd.DataFrame(summary_data)
-    
-    # Sort questions for breakdown
-    q_keys = sorted(list(all_questions))
+        question_rows.append((student_id, q_map, result.total_marks_awarded))
+
+    q_keys = sorted(all_questions)
     breakdown_columns = ["Student ID/Name"] + q_keys + ["Total"]
-    
-    df_breakdown = pd.DataFrame(question_data)
-    if not df_breakdown.empty:
-        # Keep only the display columns
-        df_breakdown_display = df_breakdown[breakdown_columns]
-    else:
-        df_breakdown_display = pd.DataFrame(columns=breakdown_columns)
-        
-    # Generate CSV
-    csv_bytes = df_summary.to_csv(index=False).encode('utf-8')
-    
+
+    # Generate CSV using stdlib csv
+    csv_buf = io.StringIO()
+    writer = csv.writer(csv_buf)
+    writer.writerow(summary_headers)
+    writer.writerows(summary_rows)
+    csv_bytes = csv_buf.getvalue().encode("utf-8")
+
     # Generate Excel
     wb = Workbook()
-    
+
     # Sheet 1: Class Summary
     ws_summary = wb.active
     ws_summary.title = "Class Summary"
-    for r in dataframe_to_rows(df_summary, index=False, header=True):
-        ws_summary.append(r)
-        
+    ws_summary.append(summary_headers)
+    for row_vals in summary_rows:
+        ws_summary.append(row_vals)
+
     # Styling variables
     header_fill = PatternFill(start_color="000080", end_color="000080", fill_type="solid")
     header_font = Font(color="FFFFFF", bold=True)
     fail_fill = PatternFill(start_color="FFC0CB", end_color="FFC0CB", fill_type="solid")
     review_fill = PatternFill(start_color="FFFF00", end_color="FFFF00", fill_type="solid")
-    thin_border = Border(left=Side(style='thin'), right=Side(style='thin'), 
+    thin_border = Border(left=Side(style='thin'), right=Side(style='thin'),
                          top=Side(style='thin'), bottom=Side(style='thin'))
 
     def apply_header_style(ws):
@@ -105,27 +98,25 @@ def generate_report_bytes(session: GradingSession) -> Tuple[bytes, bytes]:
             cell.font = header_font
             cell.alignment = Alignment(horizontal="center")
             cell.border = thin_border
-            
+
     def auto_width(ws):
         for column in ws.columns:
             max_length = 0
-            column = [cell for cell in column]
-            for cell in column:
+            col_cells = list(column)
+            for cell in col_cells:
                 try:
-                    if len(str(cell.value)) > max_length:
-                        max_length = len(cell.value)
-                except:
+                    if cell.value is not None and len(str(cell.value)) > max_length:
+                        max_length = len(str(cell.value))
+                except Exception:
                     pass
-            adjusted_width = (max_length + 2)
-            ws.column_dimensions[column[0].column_letter].width = adjusted_width
+            ws.column_dimensions[col_cells[0].column_letter].width = max_length + 2
 
     apply_header_style(ws_summary)
-    
+
     # Conditional formatting for summary
     for row in ws_summary.iter_rows(min_row=2, max_row=ws_summary.max_row, min_col=1, max_col=6):
         pass_fail_val = row[4].value
         review_val = row[5].value
-        
         for cell in row:
             cell.border = thin_border
             if pass_fail_val == "Fail":
@@ -137,35 +128,30 @@ def generate_report_bytes(session: GradingSession) -> Tuple[bytes, bytes]:
 
     # Sheet 2: Question Breakdown
     ws_breakdown = wb.create_sheet(title="Question Breakdown")
-    for r in dataframe_to_rows(df_breakdown_display, index=False, header=True):
-        ws_breakdown.append(r)
-        
+    ws_breakdown.append(breakdown_columns)
+    for s_id, q_map, total_val in question_rows:
+        ws_breakdown.append([s_id] + [q_map.get(qk, "") for qk in q_keys] + [total_val])
+
     apply_header_style(ws_breakdown)
     for row in ws_breakdown.iter_rows(min_row=2, max_row=ws_breakdown.max_row, min_col=1, max_col=len(breakdown_columns)):
         for cell in row:
             cell.border = thin_border
-            
+
     auto_width(ws_breakdown)
 
     # Sheet 3: Analytics
     ws_analytics = wb.create_sheet(title="Analytics")
-    
+
     class_avg = session.get_class_average()
-    scores = [r.total_marks_awarded for r in session.student_results]
-    
+    scores = [float(r.total_marks_awarded) for r in session.student_results]
+
     highest_score = max(scores) if scores else 0
     lowest_score = min(scores) if scores else 0
-    
-    if scores:
-        std_dev = pd.Series(scores).std()
-        if pd.isna(std_dev):
-            std_dev = 0.0
-    else:
-        std_dev = 0.0
-        
+    std_dev = statistics.stdev(scores) if len(scores) >= 2 else 0.0
+
     pass_count = sum(1 for r in session.student_results if (r.percentage or 0) >= 50.0)
     pass_rate = (pass_count / len(scores) * 100) if scores else 0
-    
+
     analytics_data = [
         ["Metric", "Value"],
         ["Class Average (%)", f"{class_avg}%"],
@@ -174,28 +160,27 @@ def generate_report_bytes(session: GradingSession) -> Tuple[bytes, bytes]:
         ["Std Deviation", f"{std_dev:.2f}"],
         ["Pass Rate", f"{pass_rate:.1f}%"]
     ]
-    
-    # Per question averages
-    if not df_breakdown.empty:
+
+    if question_rows:
         analytics_data.append([])
         analytics_data.append(["Question", "Average Score"])
         for q in q_keys:
-            raw_col = f"{q}_raw"
-            if raw_col in df_breakdown.columns:
-                avg = df_breakdown[raw_col].mean()
+            vals = raw_scores_by_q.get(q) or []
+            if vals:
+                avg = sum(vals) / len(vals)
                 analytics_data.append([q, f"{avg:.2f}"])
-                
+
     for row in analytics_data:
         ws_analytics.append(row)
-        
+
     # Style Analytics
-    for row_idx, row in enumerate(ws_analytics.iter_rows(min_row=1, max_row=ws_analytics.max_row, min_col=1, max_col=2), 1):
+    for row in ws_analytics.iter_rows(min_row=1, max_row=ws_analytics.max_row, min_col=1, max_col=2):
         for cell in row:
             if cell.value in ["Metric", "Value", "Question", "Average Score"]:
                 cell.fill = header_fill
                 cell.font = header_font
             cell.border = thin_border
-            
+
     auto_width(ws_analytics)
 
     # Sheet 4: Question Detail (audit trail — one row per student per question)

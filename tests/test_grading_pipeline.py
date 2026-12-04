@@ -742,6 +742,41 @@ def test_mcq_option_with_text_not_falsely_flagged():
     assert not q.needs_review()
 
 
+def test_vercel_serverless_compatibility(tmp_path, monkeypatch):
+    from core import evaluation, report_generator, database
+    from core.models import GradingSession, StudentGradingResult, GradedQuestion
+
+    # 1. Pure-Python evaluation fallback when pandas is absent (Vercel bundle)
+    rubric = make_rubric()
+    out = GradingOutput(assessments=[QuestionAssessment(
+        question_number="1", attempted=True, segment_ids=["S1"],
+        criterion_verdicts=[CriterionVerdict(criterion_index=i, verdict="met") for i in range(3)],
+    )])
+    res = build_student_result(rubric, out, [seg("S1", "1", 1, "x")])
+    res.student_name_or_id = "Roll 1"
+    session = GradingSession(session_id="v_test", exam_rubric=rubric)
+    session.add_result(res)
+
+    monkeypatch.setattr(evaluation, "pd", None)
+    csv_data = b"student_id,question_number,teacher_marks\nRoll_1,Q1,4\nRoll 1,2(a),0\nRoll 1,3,0\nRoll 9,1,3\n"
+    report = evaluation.compare(evaluation.ai_marks_dataframe(session), evaluation.load_teacher_csv(csv_data))
+    assert report["n"] == 3
+    assert report["unmatched_teacher_rows"] == 1
+    assert report["overall"]["mean_abs_error"] == pytest.approx(1 / 3, abs=1e-3)
+
+    # 2. Report generator (Excel + CSV + PDF report card) without pandas
+    excel_bytes, csv_bytes = report_generator.generate_report_bytes(session)
+    assert excel_bytes[:2] == b"PK"  # valid .xlsx zip container
+    assert b"Roll 1" in csv_bytes
+
+    # 3. Database directory creation for arbitrary writable paths (/tmp on Vercel)
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "nested_tmp" / "grader.db"))
+    monkeypatch.setattr(database, "DATABASE_URL", "")
+    database.init_db()
+    assert (tmp_path / "nested_tmp" / "grader.db").exists()
+
+
+
 
 
 

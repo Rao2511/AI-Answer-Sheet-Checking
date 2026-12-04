@@ -1,0 +1,1198 @@
+/* Answer Sheet Grader — Vercel Web Client */
+const state = {
+  user: null,
+  backend: "SQLite",
+  keys: { claude_saved: false, gemini_saved: false, claude_ready: false, gemini_ready: false },
+  provider: "Anthropic Claude",
+  apiKeysByProvider: { "Anthropic Claude": "", "Google Gemini": "" },
+  models: [],
+  selectedModel: "",
+  sessions: [],
+  activeSessionId: null,
+  sessionDetail: null,
+  rotations: {},
+  currentPage: "upload",
+  selectedStudentIdx: 0,
+  charts: [],
+};
+
+const $ = (id) => document.getElementById(id);
+
+function esc(s) {
+  return String(s ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function toast(msg, kind = "ok") {
+  const el = $("global-toast");
+  el.textContent = msg;
+  el.className = `toast alert-${kind}`;
+  el.classList.remove("hidden");
+  clearTimeout(el._timer);
+  el._timer = setTimeout(() => el.classList.add("hidden"), 4200);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { credentials: "same-origin", ...opts });
+  const ct = res.headers.get("content-type") || "";
+  if (ct.includes("application/json")) {
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || data.message || `HTTP ${res.status}`);
+    return data;
+  }
+  if (!res.ok) throw new Error(await res.text() || `HTTP ${res.status}`);
+  return res;
+}
+
+function letterGrade(pct) {
+  if (pct >= 90) return "A+";
+  if (pct >= 80) return "A";
+  if (pct >= 70) return "B";
+  if (pct >= 60) return "C";
+  if (pct >= 50) return "D";
+  return "F";
+}
+
+function questionNeedsReview(q) {
+  if (q.manually_reviewed) return false;
+  return (q.review_reasons && q.review_reasons.length > 0) || (q.confidence_score ?? 1) < 0.85;
+}
+
+// ─── Auth Bootstrapping ──────────────────────────────────────────────────────
+
+async function bootstrap() {
+  try {
+    const info = await api("/api/auth/me");
+    state.backend = info.backend || "SQLite";
+    state.keys = info.keys || state.keys;
+    $("sb-db-backend").textContent = state.backend;
+
+    if (!info.authenticated) {
+      $("app-shell").classList.add("hidden");
+      $("auth-gate").classList.remove("hidden");
+      if (info.needs_setup) {
+        $("setup-form").classList.remove("hidden");
+        $("login-form").classList.add("hidden");
+      } else {
+        $("setup-form").classList.add("hidden");
+        $("login-form").classList.remove("hidden");
+        $("login-user-hint").textContent = info.app_password_enabled && !info.has_users ? "(optional for shared password)" : "";
+      }
+      return;
+    }
+
+    state.user = info.user;
+    $("auth-gate").classList.add("hidden");
+    $("app-shell").classList.remove("hidden");
+    $("sb-user-name").textContent = state.user.full_name || state.user.username;
+    $("sb-user-role").textContent = state.user.role || "faculty";
+
+    // Show/hide Admin nav button
+    const adminBtn = document.querySelector('.nav-btn[data-page="admin"]');
+    if (adminBtn) adminBtn.classList.toggle("hidden", state.user.role !== "admin");
+
+    updateKeyStatusCaption();
+    await loadSessions();
+    await refreshModels();
+    renderPage();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+function updateKeyStatusCaption() {
+  const isClaude = state.provider === "Anthropic Claude";
+  const saved = isClaude ? state.keys.claude_saved : state.keys.gemini_saved;
+  const ready = isClaude ? state.keys.claude_ready : state.keys.gemini_ready;
+  const el = $("key-status-caption");
+  if (saved) el.textContent = `✓ ${isClaude ? "Claude" : "Gemini"} key saved in database`;
+  else if (ready) el.textContent = `✓ Key configured on server`;
+  else el.textContent = "Enter or save an API key above";
+}
+
+async function refreshModels() {
+  try {
+    const data = await api("/api/ai/models", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: state.provider, api_key: state.apiKeysByProvider[state.provider] || "" }),
+    });
+    state.models = data.models || [];
+    const sel = $("model-select");
+    sel.innerHTML = state.models.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+    if (state.models.length && !state.models.includes(state.selectedModel)) {
+      state.selectedModel = state.models[0];
+    }
+    sel.value = state.selectedModel;
+  } catch (_) {}
+}
+
+async function loadSessions(preferredId = null) {
+  const data = await api("/api/sessions");
+  state.sessions = data.sessions || [];
+  if (!state.sessions.length) {
+    const created = await api("/api/sessions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ exam_title: "New Examination" }),
+    });
+    state.activeSessionId = created.session_id;
+    await loadSessions(state.activeSessionId);
+    return;
+  }
+
+  const target = preferredId && state.sessions.some((s) => s.session_id === preferredId)
+    ? preferredId
+    : state.activeSessionId && state.sessions.some((s) => s.session_id === state.activeSessionId)
+      ? state.activeSessionId
+      : state.sessions[0].session_id;
+  state.activeSessionId = target;
+
+  const sel = $("session-select");
+  sel.innerHTML = state.sessions
+    .map((s) => `<option value="${esc(s.session_id)}">${esc(s.exam_title || "Exam")} (${esc(s.session_id)})</option>`)
+    .join("");
+  sel.value = state.activeSessionId;
+  $("sb-session-id").textContent = state.activeSessionId;
+
+  await loadSessionDetail();
+}
+
+async function loadSessionDetail() {
+  if (!state.activeSessionId) return;
+  state.sessionDetail = await api(`/api/sessions/${state.activeSessionId}`);
+  const gs = state.sessionDetail.grading_session;
+  let reviewCount = 0;
+  if (gs && gs.student_results) {
+    for (const s of gs.student_results) {
+      reviewCount += (s.results || []).filter(questionNeedsReview).length;
+    }
+  }
+  const badge = $("nav-review-badge");
+  if (reviewCount > 0) {
+    badge.textContent = String(reviewCount);
+    badge.classList.remove("hidden");
+  } else {
+    badge.classList.add("hidden");
+  }
+}
+
+// ─── Event Listeners (Auth & Sidebar) ────────────────────────────────────────
+
+$("setup-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await api("/api/auth/setup-admin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        full_name: $("setup-name").value,
+        username: $("setup-user").value,
+        email: $("setup-email").value,
+        password: $("setup-pass").value,
+      }),
+    });
+    $("auth-alert").classList.add("hidden");
+    await bootstrap();
+  } catch (err) {
+    $("auth-alert").textContent = err.message;
+    $("auth-alert").className = "alert alert-error";
+  }
+});
+
+$("login-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await api("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: $("login-user").value,
+        password: $("login-pass").value,
+      }),
+    });
+    $("auth-alert").classList.add("hidden");
+    await bootstrap();
+  } catch (err) {
+    $("auth-alert").textContent = err.message;
+    $("auth-alert").className = "alert alert-error";
+  }
+});
+
+$("btn-logout").addEventListener("click", async () => {
+  await api("/api/auth/logout", { method: "POST" });
+  location.reload();
+});
+
+$("session-select").addEventListener("change", async (e) => {
+  state.activeSessionId = e.target.value;
+  $("sb-session-id").textContent = state.activeSessionId;
+  state.selectedStudentIdx = 0;
+  await loadSessionDetail();
+  renderPage();
+});
+
+$("btn-new-session").addEventListener("click", async () => {
+  const title = prompt("Exam Title:", "Midterm Examination") || "New Examination";
+  const res = await api("/api/sessions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ exam_title: title }),
+  });
+  await loadSessions(res.session_id);
+  renderPage();
+});
+
+$("btn-del-session").addEventListener("click", async () => {
+  if (!state.activeSessionId || !confirm("Delete this exam session and all its files/reports?")) return;
+  await api(`/api/sessions/${state.activeSessionId}`, { method: "DELETE" });
+  state.activeSessionId = null;
+  await loadSessions();
+  renderPage();
+});
+
+$("provider-select").addEventListener("change", async (e) => {
+  state.provider = e.target.value;
+  $("api-key-input").value = state.apiKeysByProvider[state.provider] || "";
+  updateKeyStatusCaption();
+  await refreshModels();
+});
+
+$("api-key-input").addEventListener("input", (e) => {
+  state.apiKeysByProvider[state.provider] = e.target.value;
+});
+
+$("model-select").addEventListener("change", (e) => {
+  state.selectedModel = e.target.value;
+});
+
+$("btn-save-key").addEventListener("click", async () => {
+  const key = $("api-key-input").value.trim();
+  if (!key) return toast("Enter an API key first.", "warn");
+  try {
+    await api("/api/settings/api-key", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: state.provider, api_key: key }),
+    });
+    if (state.provider === "Anthropic Claude") {
+      state.keys.claude_saved = true;
+      state.keys.claude_ready = true;
+    } else {
+      state.keys.gemini_saved = true;
+      state.keys.gemini_ready = true;
+    }
+    updateKeyStatusCaption();
+    await refreshModels();
+    toast("API key saved to database!");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+
+$("btn-clear-key").addEventListener("click", async () => {
+  const slug = state.provider === "Anthropic Claude" ? "claude" : "gemini";
+  await api(`/api/settings/api-key/${slug}`, { method: "DELETE" });
+  state.apiKeysByProvider[state.provider] = "";
+  $("api-key-input").value = "";
+  if (slug === "claude") state.keys.claude_saved = false;
+  else state.keys.gemini_saved = false;
+  updateKeyStatusCaption();
+  toast("Saved API key cleared.");
+});
+
+$("btn-test-ai").addEventListener("click", async () => {
+  const el = $("ai-test-msg");
+  el.textContent = "Testing connection...";
+  try {
+    const res = await api("/api/ai/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: state.provider,
+        api_key: state.apiKeysByProvider[state.provider] || "",
+        model_name: state.selectedModel,
+      }),
+    });
+    el.textContent = res.ok ? `✅ ${res.message}` : `❌ ${res.message}`;
+    if (res.ok && res.models && res.models.length) {
+      state.models = res.models;
+      $("model-select").innerHTML = res.models.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+    }
+  } catch (err) {
+    el.textContent = `❌ ${err.message}`;
+  }
+});
+
+$("sidebar-nav").addEventListener("click", (e) => {
+  const btn = e.target.closest(".nav-btn");
+  if (!btn) return;
+  state.currentPage = btn.dataset.page;
+  document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b === btn));
+  renderPage();
+});
+
+function navigateTo(page) {
+  state.currentPage = page;
+  document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.page === page));
+  renderPage();
+}
+
+// ─── Page Router ─────────────────────────────────────────────────────────────
+
+function renderPage() {
+  state.charts.forEach((c) => c.destroy());
+  state.charts = [];
+  const p = state.currentPage;
+  if (p === "upload") return renderUploadPage();
+  if (p === "rubric") return renderRubricPage();
+  if (p === "grade") return renderGradePage();
+  if (p === "review") return renderReviewPage();
+  if (p === "reports") return renderReportsPage();
+  if (p === "analytics") return renderAnalyticsPage();
+  if (p === "downloads") return renderDownloadsPage();
+  if (p === "accuracy") return renderAccuracyPage();
+  if (p === "admin") return renderAdminPage();
+}
+
+// ─── 1. Upload Page ──────────────────────────────────────────────────────────
+
+function renderUploadPage() {
+  const d = state.sessionDetail || {};
+  const sheets = d.answer_sheets || [];
+  const qp = d.question_paper_file;
+  const rub = d.rubric_file;
+  const parsed = d.parsed_rubric;
+
+  $("page-container").innerHTML = `
+    <div class="page-header">
+      <h1>📤 Upload Examination Documents</h1>
+      <div class="muted">Upload student PDFs, official question paper, and marking scheme / rubric (`.pdf` or `.docx`).</div>
+    </div>
+    <div class="grid-3">
+      <div class="card">
+        <h3>📄 Answer Sheets (PDF)</h3>
+        <input id="up-sheets" type="file" accept=".pdf" multiple />
+        <div id="up-sheets-progress" class="tiny muted"></div>
+        <div id="sheet-list">
+          ${sheets.map((f) => `
+            <div class="file-item">
+              <div><strong>${esc(f.name)}</strong> <span class="muted">(${(f.size/1024).toFixed(1)} KB)</span></div>
+              <div class="btn-row">
+                <select class="btn-sm rot-sel" data-name="${esc(f.name)}" style="width:78px">
+                  <option value="0">0°</option><option value="90">90°</option>
+                  <option value="180">180°</option><option value="270">270°</option>
+                </select>
+                <button class="btn btn-sm btn-ocr" data-name="${esc(f.name)}">🔍 OCR</button>
+                <button class="btn btn-sm btn-del-file" data-type="answer_sheet" data-name="${esc(f.name)}">🗑️</button>
+              </div>
+            </div>
+          `).join("") || `<p class="muted">No answer sheets uploaded yet.</p>`}
+        </div>
+        <div id="ocr-preview-box" class="alert hidden" style="margin-top:10px; white-space:pre-wrap;"></div>
+      </div>
+
+      <div class="card">
+        <h3>📑 Question Paper</h3>
+        <input id="up-qp" type="file" accept=".pdf,.docx" />
+        ${qp ? `<div class="file-item"><span>✅ ${esc(qp.name)} (${(qp.size/1024).toFixed(1)} KB)</span>
+          <button class="btn btn-sm btn-del-file" data-type="question_paper" data-name="${esc(qp.name)}">🗑️</button></div>` : `<p class="muted">Optional — helps match exact questions & options.</p>`}
+      </div>
+
+      <div class="card">
+        <h3>📋 Rubric / Marking Scheme</h3>
+        <input id="up-rubric" type="file" accept=".pdf,.docx" />
+        ${rub ? `<div class="file-item"><span>✅ ${esc(rub.name)} (${(rub.size/1024).toFixed(1)} KB)</span>
+          <button class="btn btn-sm btn-del-file" data-type="rubric" data-name="${esc(rub.name)}">🗑️</button></div>` : `<p class="muted">Upload .docx/.pdf rubric (or synthesize from Question Paper).</p>`}
+        ${parsed ? `<div class="alert alert-ok" style="margin-top:10px;">Active: <strong>${esc(parsed.exam_title)}</strong> — ${parsed.questions.length} Qs (${parsed.total_marks} marks)</div>` : ""}
+      </div>
+    </div>
+
+    <button id="btn-parse-rubric" class="btn btn-primary">⚙️ Parse Rubric & Question Paper</button>
+    <div id="parse-status" class="tiny muted" style="margin-top:8px;"></div>
+  `;
+
+  async function uploadSingleFile(file, fileType) {
+    const fd = new FormData();
+    fd.append("file_type", fileType);
+    fd.append("file", file);
+    return api(`/api/sessions/${state.activeSessionId}/files`, { method: "POST", body: fd });
+  }
+
+  $("up-sheets").addEventListener("change", async (e) => {
+    const files = Array.from(e.target.files || []);
+    for (let i = 0; i < files.length; i++) {
+      $("up-sheets-progress").textContent = `Uploading ${i + 1}/${files.length}: ${files[i].name}...`;
+      try { await uploadSingleFile(files[i], "answer_sheet"); } catch (err) { toast(err.message, "error"); }
+    }
+    await loadSessionDetail();
+    renderUploadPage();
+    toast(`Uploaded ${files.length} answer sheet(s).`);
+  });
+
+  $("up-qp").addEventListener("change", async (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    try {
+      await uploadSingleFile(f, "question_paper");
+      await loadSessionDetail();
+      renderUploadPage();
+      toast("Question paper uploaded.");
+    } catch (err) { toast(err.message, "error"); }
+  });
+
+  $("up-rubric").addEventListener("change", async (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    try {
+      await uploadSingleFile(f, "rubric");
+      await loadSessionDetail();
+      renderUploadPage();
+      toast("Rubric uploaded.");
+    } catch (err) { toast(err.message, "error"); }
+  });
+
+  document.querySelectorAll(".rot-sel").forEach((s) => {
+    s.value = String(state.rotations[s.dataset.name] || 0);
+    s.addEventListener("change", () => { state.rotations[s.dataset.name] = Number(s.value); });
+  });
+
+  document.querySelectorAll(".btn-del-file").forEach((b) => {
+    b.addEventListener("click", async () => {
+      await api(`/api/sessions/${state.activeSessionId}/files/${b.dataset.type}/${encodeURIComponent(b.dataset.name)}`, { method: "DELETE" });
+      await loadSessionDetail();
+      renderUploadPage();
+      toast(`Deleted ${b.dataset.name}.`);
+    });
+  });
+
+  document.querySelectorAll(".btn-ocr").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const box = $("ocr-preview-box");
+      box.className = "alert";
+      box.textContent = "Running handwriting OCR preview...";
+      try {
+        const res = await api(`/api/sessions/${state.activeSessionId}/files/preview-ocr`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            filename: b.dataset.name,
+            provider: state.provider,
+            api_key: state.apiKeysByProvider[state.provider] || "",
+            model_name: state.selectedModel,
+            rotation_offset: state.rotations[b.dataset.name] || 0,
+          }),
+        });
+        box.textContent = `${res.filename} (${res.page_count} page(s)):\n\n${res.transcript}`;
+      } catch (err) {
+        box.className = "alert alert-error";
+        box.textContent = err.message;
+      }
+    });
+  });
+
+  $("btn-parse-rubric").addEventListener("click", async () => {
+    const btn = $("btn-parse-rubric");
+    btn.disabled = true;
+    $("parse-status").textContent = "🔍 Parsing documents with AI... (please wait)";
+    try {
+      await api(`/api/sessions/${state.activeSessionId}/parse-rubric`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: state.provider,
+          api_key: state.apiKeysByProvider[state.provider] || "",
+          model_name: state.selectedModel,
+        }),
+      });
+      await loadSessions(state.activeSessionId);
+      toast("Rubric parsed & saved!");
+      navigateTo("rubric");
+    } catch (err) {
+      $("parse-status").textContent = "";
+      toast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+// ─── 2. Rubric Review Page ───────────────────────────────────────────────────
+
+function renderRubricPage() {
+  const r = state.sessionDetail?.parsed_rubric;
+  if (!r) {
+    $("page-container").innerHTML = `<div class="page-header"><h1>📋 Rubric Review & Editor</h1></div>
+      <div class="alert alert-warn">No rubric parsed yet. Go to Upload Documents first.</div>`;
+    return;
+  }
+
+  const clone = JSON.parse(JSON.stringify(r));
+  const paint = () => {
+    const qSum = clone.questions.reduce((a, q) => a + Number(q.max_marks || 0), 0);
+    $("page-container").innerHTML = `
+      <div class="page-header"><h1>📋 Rubric Review & Editor</h1></div>
+      <div class="card">
+        <div class="grid-3">
+          <div><label>Exam Title</label><input id="ed-title" value="${esc(clone.exam_title)}" /></div>
+          <div><label>Subject</label><input id="ed-subject" value="${esc(clone.subject || "")}" /></div>
+          <div><label>Official Total Marks (sum: ${qSum.toFixed(1)})</label><input id="ed-total" type="number" step="0.5" value="${clone.total_marks || qSum}" /></div>
+        </div>
+        <label>General Grading Instructions</label>
+        <textarea id="ed-instr" rows="2">${esc(clone.instructions || "")}</textarea>
+      </div>
+
+      ${clone.questions.map((q, qi) => `
+        <div class="card">
+          <div class="grid-3">
+            <div><label>Q. Number</label><input data-qi="${qi}" class="q-num" value="${esc(q.question_number)}" /></div>
+            <div><label>Type</label>
+              <select data-qi="${qi}" class="q-type">
+                ${["mcq", "subjective", "numerical", "mathematical"].map((t) => `<option value="${t}" ${q.question_type === t ? "selected" : ""}>${t}</option>`).join("")}
+              </select>
+            </div>
+            <div><label>Max Marks</label><input data-qi="${qi}" class="q-marks" type="number" step="0.5" value="${q.max_marks}" /></div>
+          </div>
+          <label>Question Text</label>
+          <textarea data-qi="${qi}" class="q-text" rows="2">${esc(q.question_text || "")}</textarea>
+          <label>Model Answer</label>
+          <textarea data-qi="${qi}" class="q-ans" rows="2">${esc(q.model_answer || "")}</textarea>
+          <label>Grading Criteria</label>
+          ${(q.criteria || []).map((c, ci) => `
+            <div class="grid-2" style="margin-bottom:6px;">
+              <input data-qi="${qi}" data-ci="${ci}" class="c-desc" value="${esc(c.step_description)}" placeholder="Step description" />
+              <input data-qi="${qi}" data-ci="${ci}" class="c-marks" type="number" step="0.5" value="${c.allocated_marks}" />
+            </div>
+          `).join("")}
+        </div>
+      `).join("")}
+
+      <div class="card">
+        <h3>🎯 Optional Choice Rules (Best N of M)</h3>
+        ${(clone.choice_rules || []).map((cr, ri) => `
+          <div class="grid-3" style="margin-bottom:8px;">
+            <div><label>Section Name</label><input data-ri="${ri}" class="cr-name" value="${esc(cr.group_name)}" /></div>
+            <div><label>Question Numbers (comma separated)</label><input data-ri="${ri}" class="cr-qs" value="${esc((cr.question_numbers || []).join(","))}" /></div>
+            <div><label>Count Best N</label><input data-ri="${ri}" class="cr-n" type="number" min="1" value="${cr.required_count || 1}" /></div>
+          </div>
+        `).join("") || `<p class="muted">No optional section rules defined.</p>`}
+        <button id="btn-add-cr" class="btn btn-sm">+ Add Choice Group</button>
+      </div>
+
+      <button id="btn-save-rubric" class="btn btn-primary">💾 Save Changes</button>
+    `;
+
+    $("ed-title").oninput = (e) => (clone.exam_title = e.target.value);
+    $("ed-subject").oninput = (e) => (clone.subject = e.target.value || null);
+    $("ed-total").oninput = (e) => (clone.total_marks = Number(e.target.value));
+    $("ed-instr").oninput = (e) => (clone.instructions = e.target.value || null);
+    document.querySelectorAll(".q-num").forEach((el) => (el.oninput = () => (clone.questions[el.dataset.qi].question_number = el.value)));
+    document.querySelectorAll(".q-type").forEach((el) => (el.onchange = () => (clone.questions[el.dataset.qi].question_type = el.value)));
+    document.querySelectorAll(".q-marks").forEach((el) => (el.oninput = () => (clone.questions[el.dataset.qi].max_marks = Number(el.value))));
+    document.querySelectorAll(".q-text").forEach((el) => (el.oninput = () => (clone.questions[el.dataset.qi].question_text = el.value || null)));
+    document.querySelectorAll(".q-ans").forEach((el) => (el.oninput = () => (clone.questions[el.dataset.qi].model_answer = el.value)));
+    document.querySelectorAll(".c-desc").forEach((el) => (el.oninput = () => (clone.questions[el.dataset.qi].criteria[el.dataset.ci].step_description = el.value)));
+    document.querySelectorAll(".c-marks").forEach((el) => (el.oninput = () => (clone.questions[el.dataset.qi].criteria[el.dataset.ci].allocated_marks = Number(el.value))));
+    document.querySelectorAll(".cr-name").forEach((el) => (el.oninput = () => (clone.choice_rules[el.dataset.ri].group_name = el.value)));
+    document.querySelectorAll(".cr-qs").forEach((el) => (el.oninput = () => (clone.choice_rules[el.dataset.ri].question_numbers = el.value.split(",").map((x) => x.trim()).filter(Boolean))));
+    document.querySelectorAll(".cr-n").forEach((el) => (el.oninput = () => (clone.choice_rules[el.dataset.ri].required_count = Number(el.value))));
+
+    $("btn-add-cr").onclick = () => {
+      clone.choice_rules = clone.choice_rules || [];
+      clone.choice_rules.push({ group_name: `Optional Group ${clone.choice_rules.length + 1}`, question_numbers: [], required_count: 1 });
+      paint();
+    };
+    $("btn-save-rubric").onclick = async () => {
+      clone.choice_rules = (clone.choice_rules || []).filter((c) => (c.question_numbers || []).length > 0);
+      try {
+        await api(`/api/sessions/${state.activeSessionId}/rubric`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(clone),
+        });
+        await loadSessions(state.activeSessionId);
+        toast("Rubric updated and saved!");
+      } catch (err) { toast(err.message, "error"); }
+    };
+  };
+  paint();
+}
+
+// ─── 3. Auto-Grade Page ──────────────────────────────────────────────────────
+
+function renderGradePage() {
+  const d = state.sessionDetail || {};
+  const sheets = d.answer_sheets || [];
+  const rub = d.parsed_rubric;
+  const gs = d.grading_session;
+  const students = gs?.student_results || [];
+
+  if (!sheets.length || !rub) {
+    $("page-container").innerHTML = `<div class="page-header"><h1>⚡ Execute Auto-Grading</h1></div>
+      <div class="alert alert-warn">Upload answer sheets and parse a rubric first on Upload Documents.</div>`;
+    return;
+  }
+
+  const avg = students.length
+    ? (students.reduce((a, s) => a + Number(s.percentage || 0), 0) / students.length).toFixed(1)
+    : "0.0";
+
+  $("page-container").innerHTML = `
+    <div class="page-header"><h1>⚡ Execute Auto-Grading</h1></div>
+    <div class="grid-4" style="margin-bottom:14px;">
+      <div class="metric-card"><div class="metric-label">Answer Sheets</div><div class="metric-val">${sheets.length}</div></div>
+      <div class="metric-card"><div class="metric-label">Questions</div><div class="metric-val">${rub.questions.length}</div></div>
+      <div class="metric-card"><div class="metric-label">Total Marks</div><div class="metric-val">${rub.total_marks}</div></div>
+      <div class="metric-card"><div class="metric-label">AI Model</div><div class="metric-val" style="font-size:0.95rem;">${esc(state.selectedModel || "Default")}</div></div>
+    </div>
+
+    ${(d.rubric_warnings || []).map((w) => `<div class="alert alert-warn">${esc(w)}</div>`).join("")}
+
+    <div class="card">
+      <div class="btn-row" style="align-items:center; justify-content:space-between;">
+        <div style="flex:1; min-width:200px;">
+          <label>Official Exam Total Marks (Scored Out Of)</label>
+          <input id="grade-total-input" type="number" step="0.5" value="${rub.total_marks}" />
+        </div>
+        <div style="align-self:flex-end;" class="btn-row">
+          <button id="btn-recalc-total" class="btn">🔄 Recalculate Total</button>
+          <button id="btn-start-grade" class="btn btn-primary">🚀 Start Auto-Grading (${sheets.length} sheets)</button>
+        </div>
+      </div>
+      <div id="grade-progress-wrap" class="hidden">
+        <div class="progress-wrap"><div id="grade-progress-fill" class="progress-fill"></div></div>
+        <div id="grade-progress-text" class="tiny muted"></div>
+      </div>
+    </div>
+
+    ${students.length ? `
+      <div class="card">
+        <div class="btn-row" style="justify-content:space-between; align-items:center; margin-bottom:12px;">
+          <div><strong>🎉 Graded ${students.length} Student(s)</strong> • Class Avg: <strong>${avg}%</strong></div>
+          <div class="btn-row">
+            <a href="/api/sessions/${state.activeSessionId}/download/zip" class="btn btn-sm">📦 Download ZIP Bundle</a>
+            <button id="btn-del-all-students" class="btn btn-sm">🗑️ Delete All Student Reports</button>
+          </div>
+        </div>
+        ${students.map((s, idx) => `
+          <div class="file-item">
+            <div>
+              <strong>👤 ${esc(s.student_name_or_id)}</strong>
+              <span style="color:var(--red); font-weight:700; margin-left:10px;">
+                ${Number(s.total_marks_awarded).toFixed(1)} / ${Number(s.total_max_marks).toFixed(1)} (${Number(s.percentage || 0).toFixed(1)}%)
+              </span>
+              ${(s.results || []).some(questionNeedsReview) ? `<span class="badge">Needs Review</span>` : ""}
+            </div>
+            <div class="btn-row">
+              <a href="/api/sessions/${state.activeSessionId}/download/report-card/${idx}" class="btn btn-sm">📑 Report Card</a>
+              <a href="/api/sessions/${state.activeSessionId}/download/annotated/${idx}" class="btn btn-sm">📝 Graded Sheet</a>
+              <button class="btn btn-sm btn-regrade" data-file="${esc(s.source_filename || (s.student_name_or_id + '.pdf'))}" data-name="${esc(s.student_name_or_id)}">🔄 Re-Grade</button>
+              <button class="btn btn-sm btn-del-student" data-name="${esc(s.student_name_or_id)}" data-file="${esc(s.source_filename || '')}">🗑️ Delete Report</button>
+            </div>
+          </div>
+        `).join("")}
+      </div>
+    ` : ""}
+  `;
+
+  $("btn-recalc-total").onclick = async () => {
+    const t = Number($("grade-total-input").value);
+    await api(`/api/sessions/${state.activeSessionId}/recalculate-total`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ total_marks: t }),
+    });
+    await loadSessionDetail();
+    renderGradePage();
+    toast(`Recalculated out of ${t} marks.`);
+  };
+
+  $("btn-start-grade").onclick = async () => {
+    const btn = $("btn-start-grade");
+    btn.disabled = true;
+    $("grade-progress-wrap").classList.remove("hidden");
+    const totalMarks = Number($("grade-total-input").value) || rub.total_marks;
+    let errors = 0;
+
+    for (let i = 0; i < sheets.length; i++) {
+      const f = sheets[i];
+      $("grade-progress-text").textContent = `Grading ${i + 1}/${sheets.length}: ${f.name}...`;
+      try {
+        await api(`/api/sessions/${state.activeSessionId}/grade-student`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            filename: f.name,
+            provider: state.provider,
+            api_key: state.apiKeysByProvider[state.provider] || "",
+            model_name: state.selectedModel,
+            rotation_offset: state.rotations[f.name] || 0,
+            exam_total_marks: totalMarks,
+          }),
+        });
+      } catch (err) {
+        errors++;
+        toast(`Failed grading ${f.name}: ${err.message}`, "error");
+      }
+      $("grade-progress-fill").style.width = `${Math.round(((i + 1) / sheets.length) * 100)}%`;
+    }
+
+    await loadSessionDetail();
+    renderGradePage();
+    toast(errors ? `Finished with ${errors} error(s).` : "All answer sheets graded!", errors ? "warn" : "ok");
+  };
+
+  const delAllBtn = $("btn-del-all-students");
+  if (delAllBtn) {
+    delAllBtn.onclick = async () => {
+      if (!confirm("Delete ALL student reports in this session?")) return;
+      await api(`/api/sessions/${state.activeSessionId}/students`, { method: "DELETE" });
+      await loadSessionDetail();
+      renderGradePage();
+      toast("Deleted all student reports.");
+    };
+  }
+
+  document.querySelectorAll(".btn-regrade").forEach((b) => {
+    b.onclick = async () => {
+      b.disabled = true;
+      b.textContent = "⏳ Re-grading...";
+      try {
+        await api(`/api/sessions/${state.activeSessionId}/grade-student`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            filename: b.dataset.file,
+            provider: state.provider,
+            api_key: state.apiKeysByProvider[state.provider] || "",
+            model_name: state.selectedModel,
+            rotation_offset: state.rotations[b.dataset.file] || 0,
+          }),
+        });
+        await loadSessionDetail();
+        renderGradePage();
+        toast(`Re-graded ${b.dataset.name}!`);
+      } catch (err) {
+        toast(err.message, "error");
+        b.disabled = false;
+        b.textContent = "🔄 Re-Grade";
+      }
+    };
+  });
+
+  document.querySelectorAll(".btn-del-student").forEach((b) => {
+    b.onclick = async () => {
+      await api(`/api/sessions/${state.activeSessionId}/students/${encodeURIComponent(b.dataset.name)}?source_filename=${encodeURIComponent(b.dataset.file)}`, {
+        method: "DELETE",
+      });
+      await loadSessionDetail();
+      renderGradePage();
+      toast(`Deleted report for ${b.dataset.name}.`);
+    };
+  });
+}
+
+// ─── 4. Manual Review Page ───────────────────────────────────────────────────
+
+async function renderReviewPage() {
+  const gs = state.sessionDetail?.grading_session;
+  const students = gs?.student_results || [];
+  if (!students.length) {
+    $("page-container").innerHTML = `<div class="page-header"><h1>🔍 Manual Review</h1></div>
+      <div class="alert alert-warn">No grading results available yet.</div>`;
+    return;
+  }
+
+  const flagged = [];
+  for (const s of students) {
+    for (const q of (s.results || [])) {
+      if (questionNeedsReview(q)) flagged.push({ student: s, q });
+    }
+  }
+
+  let logs = [];
+  try { logs = (await api(`/api/sessions/${state.activeSessionId}/review-log`)).logs || []; } catch (_) {}
+
+  $("page-container").innerHTML = `
+    <div class="page-header"><h1>🔍 Manual Review Queue</h1></div>
+    ${!flagged.length ? `<div class="alert alert-ok">🎉 No answers are waiting for review.</div>` : `
+      <div class="alert alert-warn"><strong>${flagged.length}</strong> answer(s) flagged for faculty review. Original AI marks are preserved for accuracy auditing.</div>
+      ${flagged.map(({ student, q }, idx) => `
+        <div class="card">
+          <div style="display:flex; justify-content:space-between;">
+            <strong>👤 ${esc(student.student_name_or_id)} — Question ${esc(q.question_number)}</strong>
+            <span class="badge">AI Score: ${q.marks_awarded} / ${q.max_marks}</span>
+          </div>
+          <p class="tiny muted">Why flagged: ${esc((q.review_reasons || ["Low confidence"]).join("; "))}</p>
+          <label>Student Transcription</label>
+          <div class="alert" style="white-space:pre-wrap;">${esc(q.transcription || "(blank)")}</div>
+          <p class="muted">${esc(q.step_by_step_feedback || "")}</p>
+          <div class="grid-3">
+            <div><label>Final Marks</label><input id="rev-m-${idx}" type="number" step="0.5" min="0" max="${q.max_marks}" value="${q.marks_awarded}" /></div>
+            <div><label>Review Note</label><input id="rev-n-${idx}" placeholder="Reason for override / approval" /></div>
+            <div style="align-self:flex-end;" class="btn-row">
+              <button class="btn btn-primary btn-apply-rev" data-idx="${idx}" data-stu="${esc(student.student_name_or_id)}" data-q="${esc(q.question_number)}">✅ Save & Approve</button>
+            </div>
+          </div>
+        </div>
+      `).join("")}
+    `}
+
+    ${logs.length ? `
+      <div class="card">
+        <h3>📜 Audit Log</h3>
+        <table>
+          <thead><tr><th>Time</th><th>Student</th><th>Q#</th><th>AI Marks</th><th>Final Marks</th><th>Reviewer</th><th>Note</th></tr></thead>
+          <tbody>
+            ${logs.slice(0, 25).map((l) => `
+              <tr>
+                <td>${esc((l.reviewed_at || "").slice(0, 19))}</td>
+                <td>${esc(l.student_name_or_id)}</td>
+                <td>${esc(l.question_number)}</td>
+                <td>${l.old_marks}</td>
+                <td><strong>${l.new_marks}</strong></td>
+                <td>${esc(l.reviewed_by)}</td>
+                <td>${esc(l.note || "")}</td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      </div>
+    ` : ""}
+  `;
+
+  document.querySelectorAll(".btn-apply-rev").forEach((b) => {
+    b.onclick = async () => {
+      const i = b.dataset.idx;
+      try {
+        await api(`/api/sessions/${state.activeSessionId}/review`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            student_name_or_id: b.dataset.stu,
+            question_number: b.dataset.q,
+            new_marks: Number($(`rev-m-${i}`).value),
+            note: $(`rev-n-${i}`).value,
+            action: "override",
+          }),
+        });
+        await loadSessionDetail();
+        renderReviewPage();
+        toast("Review saved & logged!");
+      } catch (err) { toast(err.message, "error"); }
+    };
+  });
+}
+
+// ─── 5. Detailed Student Reports ─────────────────────────────────────────────
+
+function renderReportsPage() {
+  const gs = state.sessionDetail?.grading_session;
+  const students = gs?.student_results || [];
+  if (!students.length) {
+    $("page-container").innerHTML = `<div class="page-header"><h1>📑 Detailed Student Reports</h1></div>
+      <div class="alert alert-warn">No graded student reports yet.</div>`;
+    return;
+  }
+
+  if (state.selectedStudentIdx >= students.length) state.selectedStudentIdx = 0;
+  const s = students[state.selectedStudentIdx];
+  const pct = Number(s.percentage || 0);
+  const srcFile = s.source_filename || `${s.student_name_or_id}.pdf`;
+
+  $("page-container").innerHTML = `
+    <div class="page-header"><h1>📑 Detailed Student Reports</h1></div>
+    <div class="card">
+      <div class="grid-2" style="align-items:end;">
+        <div>
+          <label>Select Student</label>
+          <select id="rep-student-sel">
+            ${students.map((st, idx) => `<option value="${idx}" ${idx === state.selectedStudentIdx ? "selected" : ""}>
+              ${esc(st.student_name_or_id)} — ${Number(st.total_marks_awarded).toFixed(1)}/${Number(st.total_max_marks).toFixed(1)} (${Number(st.percentage || 0).toFixed(1)}%)
+            </option>`).join("")}
+          </select>
+        </div>
+        <div class="btn-row">
+          <a href="/api/sessions/${state.activeSessionId}/download/report-card/${state.selectedStudentIdx}" class="btn btn-sm">📑 Report Card PDF</a>
+          <a href="/api/sessions/${state.activeSessionId}/download/annotated/${state.selectedStudentIdx}" class="btn btn-sm">📝 Graded Sheet PDF</a>
+          <button id="sr-regrade" class="btn btn-sm">🔄 Re-Grade</button>
+          <button id="sr-delete" class="btn btn-sm">🗑️ Delete Report</button>
+          <button id="sr-delete-all" class="btn btn-sm">🗑️ Delete All</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-4" style="margin-bottom:14px;">
+      <div class="metric-card"><div class="metric-label">Student</div><div class="metric-val" style="font-size:1.05rem;">${esc(s.student_name_or_id)}</div></div>
+      <div class="metric-card"><div class="metric-label">Total Score</div><div class="metric-val">${Number(s.total_marks_awarded).toFixed(1)} / ${Number(s.total_max_marks).toFixed(1)}</div></div>
+      <div class="metric-card"><div class="metric-label">Percentage</div><div class="metric-val">${pct.toFixed(1)}%</div></div>
+      <div class="metric-card"><div class="metric-label">Letter Grade</div><div class="metric-val">${letterGrade(pct)}</div></div>
+    </div>
+
+    ${(s.results || []).map((q) => `
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
+          <strong>Question ${esc(q.question_number)} (Page ${q.page_number || 1})</strong>
+          <strong style="color:var(--red);">${q.marks_awarded} / ${q.max_marks}</strong>
+        </div>
+        <div class="alert" style="white-space:pre-wrap; background:#f8fafc;">${esc(q.transcription || "(Not attempted)")}</div>
+        <p class="muted" style="margin:6px 0;"><strong>Feedback:</strong> ${esc(q.step_by_step_feedback || "")}</p>
+      </div>
+    `).join("")}
+  `;
+
+  $("rep-student-sel").onchange = (e) => { state.selectedStudentIdx = Number(e.target.value); renderReportsPage(); };
+  $("sr-regrade").onclick = async () => {
+    $("sr-regrade").disabled = true;
+    $("sr-regrade").textContent = "⏳ Re-grading...";
+    try {
+      await api(`/api/sessions/${state.activeSessionId}/grade-student`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          filename: srcFile,
+          provider: state.provider,
+          api_key: state.apiKeysByProvider[state.provider] || "",
+          model_name: state.selectedModel,
+        }),
+      });
+      await loadSessionDetail();
+      renderReportsPage();
+      toast(`Re-graded ${s.student_name_or_id}!`);
+    } catch (err) { toast(err.message, "error"); $("sr-regrade").disabled = false; }
+  };
+  $("sr-delete").onclick = async () => {
+    await api(`/api/sessions/${state.activeSessionId}/students/${encodeURIComponent(s.student_name_or_id)}?source_filename=${encodeURIComponent(s.source_filename || "")}`, { method: "DELETE" });
+    state.selectedStudentIdx = 0;
+    await loadSessionDetail();
+    renderReportsPage();
+    toast("Deleted student report.");
+  };
+  $("sr-delete-all").onclick = async () => {
+    if (!confirm("Delete ALL student reports in this session?")) return;
+    await api(`/api/sessions/${state.activeSessionId}/students`, { method: "DELETE" });
+    state.selectedStudentIdx = 0;
+    await loadSessionDetail();
+    renderReportsPage();
+    toast("Deleted all student reports.");
+  };
+}
+
+// ─── 6. Class Analytics ──────────────────────────────────────────────────────
+
+function renderAnalyticsPage() {
+  const gs = state.sessionDetail?.grading_session;
+  const students = gs?.student_results || [];
+  if (!students.length) {
+    $("page-container").innerHTML = `<div class="page-header"><h1>📊 Class Analytics</h1></div>
+      <div class="alert alert-warn">No grading data available yet.</div>`;
+    return;
+  }
+
+  const pcts = students.map((s) => Number(s.percentage || 0));
+  const avg = (pcts.reduce((a, b) => a + b, 0) / pcts.length).toFixed(1);
+  const high = Math.max(...pcts).toFixed(1);
+  const low = Math.min(...pcts).toFixed(1);
+  const passCount = pcts.filter((p) => p >= 50).length;
+  const passRate = ((passCount / pcts.length) * 100).toFixed(1);
+
+  const qTotals = {};
+  for (const s of students) {
+    for (const q of (s.results || [])) {
+      const k = `Q${q.question_number}`;
+      qTotals[k] = qTotals[k] || [];
+      qTotals[k].push(q.max_marks > 0 ? (q.marks_awarded / q.max_marks) * 100 : 0);
+    }
+  }
+  const qLabels = Object.keys(qTotals);
+  const qAvgs = qLabels.map((k) => +(qTotals[k].reduce((a, b) => a + b, 0) / qTotals[k].length).toFixed(1));
+
+  $("page-container").innerHTML = `
+    <div class="page-header"><h1>📊 Class Analytics</h1></div>
+    <div class="grid-5" style="margin-bottom:16px;">
+      <div class="metric-card"><div class="metric-label">Total Students</div><div class="metric-val">${students.length}</div></div>
+      <div class="metric-card"><div class="metric-label">Class Average</div><div class="metric-val">${avg}%</div></div>
+      <div class="metric-card"><div class="metric-label">Highest</div><div class="metric-val">${high}%</div></div>
+      <div class="metric-card"><div class="metric-label">Lowest</div><div class="metric-val">${low}%</div></div>
+      <div class="metric-card"><div class="metric-label">Pass Rate</div><div class="metric-val">${passRate}%</div></div>
+    </div>
+    <div class="grid-2">
+      <div class="card"><h3>Student Scores (%)</h3><canvas id="ch-students"></canvas></div>
+      <div class="card"><h3>Question-wise Avg (%)</h3><canvas id="ch-questions"></canvas></div>
+    </div>
+  `;
+
+  if (window.Chart) {
+    state.charts.push(new Chart($("ch-students"), {
+      type: "bar",
+      data: {
+        labels: students.map((s) => s.student_name_or_id),
+        datasets: [{ label: "Score %", data: pcts, backgroundColor: "#eb1c24" }],
+      },
+      options: { scales: { y: { beginAtZero: true, max: 100 } } },
+    }));
+    state.charts.push(new Chart($("ch-questions"), {
+      type: "bar",
+      data: {
+        labels: qLabels,
+        datasets: [{ label: "Avg %", data: qAvgs, backgroundColor: "#0f172a" }],
+      },
+      options: { scales: { y: { beginAtZero: true, max: 100 } } },
+    }));
+  }
+}
+
+// ─── 7. Exports & Downloads ──────────────────────────────────────────────────
+
+function renderDownloadsPage() {
+  const gs = state.sessionDetail?.grading_session;
+  const students = gs?.student_results || [];
+  if (!students.length) {
+    $("page-container").innerHTML = `<div class="page-header"><h1>📥 Export & Downloads</h1></div>
+      <div class="alert alert-warn">No grading results yet.</div>`;
+    return;
+  }
+  const sid = state.activeSessionId;
+  $("page-container").innerHTML = `
+    <div class="page-header"><h1>📥 Export & Downloads</h1></div>
+    <div class="card">
+      <h3>📊 Class Reports</h3>
+      <div class="btn-row">
+        <a href="/api/sessions/${sid}/download/excel" class="btn btn-primary">📉 Download Excel Report (.xlsx)</a>
+        <a href="/api/sessions/${sid}/download/csv" class="btn">📄 Download CSV Report (.csv)</a>
+        <a href="/api/sessions/${sid}/download/zip" class="btn">📦 Download Full ZIP Archive</a>
+      </div>
+    </div>
+    <div class="card">
+      <h3>📝 Individual Graded PDFs & Report Cards</h3>
+      ${students.map((s, idx) => `
+        <div class="file-item">
+          <strong>${esc(s.student_name_or_id)} (${Number(s.percentage || 0).toFixed(1)}%)</strong>
+          <div class="btn-row">
+            <a href="/api/sessions/${sid}/download/report-card/${idx}" class="btn btn-sm">📑 Report Card</a>
+            <a href="/api/sessions/${sid}/download/annotated/${idx}" class="btn btn-sm">📝 Graded Sheet</a>
+          </div>
+        </div>
+      `).join("")}
+    </div>
+  `;
+}
+
+// ─── 8. Accuracy Check ───────────────────────────────────────────────────────
+
+function renderAccuracyPage() {
+  $("page-container").innerHTML = `
+    <div class="page-header"><h1>🎯 Accuracy Benchmark</h1>
+      <div class="muted">Compare AI original marks against a teacher-marked CSV (`student_id,question_number,teacher_marks`).</div>
+    </div>
+    <div class="card">
+      <input id="acc-csv" type="file" accept=".csv" />
+      <div id="acc-results" style="margin-top:14px;"></div>
+    </div>
+  `;
+  $("acc-csv").onchange = async (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    const fd = new FormData();
+    fd.append("file", f);
+    try {
+      const r = await api(`/api/sessions/${state.activeSessionId}/accuracy`, { method: "POST", body: fd });
+      if (!r.n) {
+        $("acc-results").innerHTML = `<div class="alert alert-warn">No matching student/question rows found.</div>`;
+        return;
+      }
+      const o = r.overall;
+      $("acc-results").innerHTML = `
+        <div class="grid-4" style="margin-bottom:14px;">
+          <div class="metric-card"><div class="metric-label">Matched Answers</div><div class="metric-val">${r.n}</div></div>
+          <div class="metric-card"><div class="metric-label">Mean Abs Error</div><div class="metric-val">${o.mean_abs_error}</div></div>
+          <div class="metric-card"><div class="metric-label">Within ±1 Mark</div><div class="metric-val">${o.within_1_pct}%</div></div>
+          <div class="metric-card"><div class="metric-label">Bias (AI - Teacher)</div><div class="metric-val">${o.bias_ai_minus_teacher}</div></div>
+        </div>
+        <table>
+          <thead><tr><th>Student</th><th>Q#</th><th>AI Marks</th><th>Teacher Marks</th><th>Max</th></tr></thead>
+          <tbody>${(r.worst || []).map((w) => `<tr><td>${esc(w.student_id)}</td><td>${esc(w.question_number)}</td><td>${w.ai_marks}</td><td>${w.teacher_marks}</td><td>${w.max_marks}</td></tr>`).join("")}</tbody>
+        </table>
+      `;
+    } catch (err) { toast(err.message, "error"); }
+  };
+}
+
+// ─── 9. Admin Profile ────────────────────────────────────────────────────────
+
+async function renderAdminPage() {
+  if (state.user?.role !== "admin") {
+    $("page-container").innerHTML = `<div class="alert alert-error">Admin role required.</div>`;
+    return;
+  }
+  const data = await api("/api/admin/users");
+  const users = data.users || [];
+
+  $("page-container").innerHTML = `
+    <div class="page-header"><h1>👑 Admin Profile & User Management</h1></div>
+    <div class="grid-2">
+      <div class="card">
+        <h3>➕ Create Faculty / Admin Account</h3>
+        <form id="adm-create-form">
+          <label>Full Name</label><input id="adm-name" required />
+          <label>Username</label><input id="adm-user" required />
+          <label>Email</label><input id="adm-email" type="email" />
+          <label>Role</label><select id="adm-role"><option value="faculty">faculty</option><option value="admin">admin</option></select>
+          <label>Password (min 6 chars)</label><input id="adm-pass" type="password" required />
+          <button type="submit" class="btn btn-primary" style="margin-top:12px;">Create Account</button>
+        </form>
+      </div>
+      <div class="card">
+        <h3>👥 Registered Accounts (${users.length})</h3>
+        <table>
+          <thead><tr><th>User</th><th>Role</th><th>Status</th><th>Action</th></tr></thead>
+          <tbody>
+            ${users.map((u) => `
+              <tr>
+                <td><strong>${esc(u.username)}</strong><br/><span class="muted tiny">${esc(u.full_name)}</span></td>
+                <td>${esc(u.role)}</td>
+                <td>${u.is_active ? "Active" : "Disabled"}</td>
+                <td><button class="btn btn-sm btn-toggle-u" data-u="${esc(u.username)}" data-act="${u.is_active ? 0 : 1}">${u.is_active ? "Disable" : "Enable"}</button></td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  $("adm-create-form").onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/admin/users", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          full_name: $("adm-name").value,
+          username: $("adm-user").value,
+          email: $("adm-email").value,
+          role: $("adm-role").value,
+          password: $("adm-pass").value,
+        }),
+      });
+      toast("Account created!");
+      renderAdminPage();
+    } catch (err) { toast(err.message, "error"); }
+  };
+
+  document.querySelectorAll(".btn-toggle-u").forEach((b) => {
+    b.onclick = async () => {
+      await api(`/api/admin/users/${encodeURIComponent(b.dataset.u)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ is_active: b.dataset.act === "1" }),
+      });
+      renderAdminPage();
+    };
+  });
+}
+
+bootstrap();
