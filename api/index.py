@@ -29,54 +29,61 @@ from fastapi import Cookie, Depends, FastAPI, File, Form, HTTPException, Respons
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from core.ai_client import (
-    CLAUDE_MODELS,
-    GEMINI_DEFAULT_MODELS,
-    get_available_models,
-    is_claude_key,
-    test_api_connection,
-)
-from core.auth import (
-    authenticate_user,
-    count_users,
-    create_user,
-    list_users,
-    reset_user_password,
-    set_user_active,
-    set_user_role,
-)
-from core.database import (
-    delete_all_student_evaluations,
-    delete_file,
-    delete_saved_api_key,
-    delete_session,
-    delete_student_evaluation,
-    delete_student_evaluation_by_file,
-    get_database_backend,
-    get_database_stats,
-    get_files_for_session,
-    get_review_log,
-    get_saved_api_key,
-    get_setting,
-    init_db,
-    list_all_sessions,
-    load_full_session,
-    save_api_key,
-    save_file,
-    save_or_update_session,
-    save_setting,
-    save_student_evaluation,
-    update_question_override,
-)
-from core.evaluation import ai_marks_dataframe, compare, load_teacher_csv
-from core.grading_engine import grade_student_exam, question_paper_is_truncated
-from core.handwriting_ocr import transcribe_handwritten_sheet
-from core.models import ExamRubric, GradingSession
-from core.pdf_annotator import annotate_graded_pdf, find_source_pdf
-from core.pdf_processor import render_pdf_pages
-from core.report_generator import generate_report_bytes, generate_student_report_card_pdf
-from core.rubric_parser import extract_text_from_file_bytes, parse_rubric_document
-from core.scoring import apply_choice_rules, rubric_warnings
+import traceback as _traceback
+
+_IMPORT_ERROR: Optional[str] = None
+try:
+    from core.ai_client import (
+        CLAUDE_MODELS,
+        GEMINI_DEFAULT_MODELS,
+        get_available_models,
+        is_claude_key,
+        test_api_connection,
+    )
+    from core.auth import (
+        authenticate_user,
+        count_users,
+        create_user,
+        list_users,
+        reset_user_password,
+        set_user_active,
+        set_user_role,
+    )
+    from core.database import (
+        delete_all_student_evaluations,
+        delete_file,
+        delete_saved_api_key,
+        delete_session,
+        delete_student_evaluation,
+        delete_student_evaluation_by_file,
+        get_database_backend,
+        get_database_stats,
+        get_files_for_session,
+        get_review_log,
+        get_saved_api_key,
+        get_setting,
+        init_db,
+        list_all_sessions,
+        load_full_session,
+        save_api_key,
+        save_file,
+        save_or_update_session,
+        save_setting,
+        save_student_evaluation,
+        update_question_override,
+    )
+    from core.evaluation import ai_marks_dataframe, compare, load_teacher_csv
+    from core.grading_engine import grade_student_exam, question_paper_is_truncated
+    from core.handwriting_ocr import transcribe_handwritten_sheet
+    from core.models import ExamRubric, GradingSession
+    from core.pdf_annotator import annotate_graded_pdf, find_source_pdf
+    from core.pdf_processor import render_pdf_pages
+    from core.report_generator import generate_report_bytes, generate_student_report_card_pdf
+    from core.rubric_parser import extract_text_from_file_bytes, parse_rubric_document
+    from core.scoring import apply_choice_rules, rubric_warnings
+except Exception:
+    _IMPORT_ERROR = _traceback.format_exc()
+    ExamRubric = Any  # type: ignore
 
 app = FastAPI(title="Answer Sheet Grader API", version="2.1")
 
@@ -226,14 +233,24 @@ class ReviewReq(BaseModel):
 
 @app.get("/api/health")
 def health():
-    init_db()
-    return {"ok": True, "backend": get_database_backend(), "vercel": bool(os.getenv("VERCEL"))}
+    if _IMPORT_ERROR:
+        return JSONResponse(status_code=500, content={"ok": False, "import_error": _IMPORT_ERROR})
+    try:
+        init_db()
+        return {"ok": True, "backend": get_database_backend(), "vercel": bool(os.getenv("VERCEL"))}
+    except Exception:
+        return JSONResponse(status_code=500, content={"ok": False, "runtime_error": _traceback.format_exc()})
 
 
 @app.get("/api/auth/me")
 def auth_me(grader_auth_token: Optional[str] = Cookie(default=None)):
-    init_db()
-    stats = get_database_stats()
+    if _IMPORT_ERROR:
+        raise HTTPException(status_code=500, detail=f"Backend import failed: {_IMPORT_ERROR.splitlines()[-1]}")
+    try:
+        init_db()
+        stats = get_database_stats()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database error: {e}")
     allow_no_pw = os.getenv("ALLOW_NO_PASSWORD", "").strip() == "1"
     app_pw_enabled = bool((os.getenv("APP_PASSWORD") or "").strip())
     has_users = count_users() > 0

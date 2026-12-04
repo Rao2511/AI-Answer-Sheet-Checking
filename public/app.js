@@ -99,7 +99,10 @@ async function bootstrap() {
     await refreshModels();
     renderPage();
   } catch (err) {
-    toast(err.message, "error");
+    $("app-shell").classList.add("hidden");
+    $("auth-gate").classList.remove("hidden");
+    $("auth-alert").textContent = `Backend error: ${err.message}`;
+    $("auth-alert").className = "alert alert-error";
   }
 }
 
