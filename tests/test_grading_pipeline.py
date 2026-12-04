@@ -775,6 +775,12 @@ def test_vercel_serverless_compatibility(tmp_path, monkeypatch):
     database.init_db()
     assert (tmp_path / "nested_tmp" / "grader.db").exists()
 
+    # 4. Sanitize Supabase/Vercel Postgres DSN query params unsupported by libpq
+    cleaned = database._sanitize_pg_dsn(
+        "postgres://u:p@aws-0-ap-south-1.pooler.supabase.com:6543/postgres?sslmode=require&supa=base-pooler.x&pgbouncer=true"
+    )
+    assert cleaned == "postgresql://u:p@aws-0-ap-south-1.pooler.supabase.com:6543/postgres?sslmode=require"
+
 
 
 

@@ -35,6 +35,22 @@ DB_PATH = os.path.join(DATA_DIR, "grader.db")
 _DB_INITIALIZED_KEY: Optional[str] = None
 
 
+_NON_LIBPQ_PARAMS = {"supa", "pgbouncer", "connection_limit", "pool_timeout", "schema", "prisma"}
+
+
+def _sanitize_pg_dsn(url: str) -> str:
+    if not url:
+        return ""
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    if "?" not in url:
+        return url
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+    parts = urlsplit(url)
+    kept = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k.lower() not in _NON_LIBPQ_PARAMS]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept), parts.fragment))
+
+
 def _get_database_url() -> str:
     url = ""
     for env_key in ("DATABASE_URL", "POSTGRES_URL", "POSTGRES_URL_NON_POOLING"):
@@ -53,9 +69,7 @@ def _get_database_url() -> str:
                         break
         except Exception:
             url = ""
-    if url.startswith("postgres://"):
-        url = "postgresql://" + url[len("postgres://"):]
-    return url
+    return _sanitize_pg_dsn(url)
 
 
 def is_postgres() -> bool:
