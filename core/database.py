@@ -36,12 +36,21 @@ _DB_INITIALIZED_KEY: Optional[str] = None
 
 
 def _get_database_url() -> str:
-    url = os.getenv("DATABASE_URL", "").strip()
+    url = ""
+    for env_key in ("DATABASE_URL", "POSTGRES_URL", "POSTGRES_URL_NON_POOLING"):
+        val = os.getenv(env_key, "").strip()
+        if val:
+            url = val
+            break
     if not url:
         try:
             import streamlit as st
             if hasattr(st, "secrets"):
-                url = str(st.secrets.get("DATABASE_URL", "") or "").strip()
+                for env_key in ("DATABASE_URL", "POSTGRES_URL", "POSTGRES_URL_NON_POOLING"):
+                    val = str(st.secrets.get(env_key, "") or "").strip()
+                    if val:
+                        url = val
+                        break
         except Exception:
             url = ""
     if url.startswith("postgres://"):
