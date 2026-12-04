@@ -87,6 +87,14 @@ except Exception:
 
 app = FastAPI(title="Answer Sheet Grader API", version="2.1")
 
+
+@app.exception_handler(Exception)
+def _unhandled_exception_handler(_request, exc: Exception):
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"{type(exc).__name__}: {exc}"},
+    )
+
 _COOKIE_NAME = "grader_auth_token"
 _EPHEMERAL_SECRET = secrets.token_hex(32)
 
@@ -458,11 +466,16 @@ def get_session_detail(session_id: str, user: Dict[str, Any] = Depends(_current_
     bundle = load_full_session(session_id)
     if not bundle:
         raise HTTPException(status_code=404, detail="Session not found.")
-    rubric: Optional[ExamRubric] = bundle.get("parsed_rubric")
+    rubric: Optional[ExamRubric] = bundle.get("rubric")
     gs: Optional[GradingSession] = bundle.get("grading_session")
     return {
         "session_id": session_id,
-        "meta": bundle["meta"],
+        "meta": {
+            "exam_title": bundle.get("exam_title"),
+            "subject": bundle.get("subject"),
+            "total_marks": bundle.get("total_marks"),
+            "instructions": bundle.get("instructions"),
+        },
         "answer_sheets": [
             {"name": f.name, "size": f.size} for f in bundle.get("answer_sheets", [])
         ],
@@ -619,8 +632,8 @@ def update_session_rubric(
     user: Dict[str, Any] = Depends(_current_user),
 ):
     bundle = load_full_session(session_id)
-    if bundle and bundle.get("parsed_rubric") and not rubric.question_paper_text:
-        rubric.question_paper_text = bundle["parsed_rubric"].question_paper_text
+    if bundle and bundle.get("rubric") and not rubric.question_paper_text:
+        rubric.question_paper_text = bundle["rubric"].question_paper_text
 
     save_or_update_session(
         session_id=session_id,
@@ -648,9 +661,9 @@ def grade_single_student(
         raise HTTPException(status_code=400, detail="API key is required.")
 
     bundle = load_full_session(session_id)
-    if not bundle or not bundle.get("parsed_rubric"):
+    if not bundle or not bundle.get("rubric"):
         raise HTTPException(status_code=400, detail="Parse a rubric for this session first.")
-    rubric: ExamRubric = bundle["parsed_rubric"]
+    rubric: ExamRubric = bundle["rubric"]
     if req.exam_total_marks and float(req.exam_total_marks) > 0:
         rubric.total_marks = float(req.exam_total_marks)
 
@@ -704,9 +717,9 @@ def recalc_total(
     user: Dict[str, Any] = Depends(_current_user),
 ):
     bundle = load_full_session(session_id)
-    if not bundle or not bundle.get("parsed_rubric"):
+    if not bundle or not bundle.get("rubric"):
         raise HTTPException(status_code=404, detail="Session or rubric not found.")
-    rubric: ExamRubric = bundle["parsed_rubric"]
+    rubric: ExamRubric = bundle["rubric"]
     rubric.total_marks = float(req.total_marks)
     save_or_update_session(session_id, total_marks=float(req.total_marks), rubric=rubric)
 

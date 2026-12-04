@@ -101,6 +101,7 @@ async function bootstrap() {
   } catch (err) {
     $("app-shell").classList.add("hidden");
     $("auth-gate").classList.remove("hidden");
+    $("login-form").classList.remove("hidden");
     $("auth-alert").textContent = `Backend error: ${err.message}`;
     $("auth-alert").className = "alert alert-error";
   }
