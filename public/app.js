@@ -347,9 +347,39 @@ function navigateTo(page) {
 
 // ─── Page Router ─────────────────────────────────────────────────────────────
 
+function renderTopbar() {
+  const bar = $("topbar-context");
+  if (!bar) return;
+  const d = state.sessionDetail || {};
+  const meta = d.meta || {};
+  const sheetsCount = (d.answer_sheets || []).length;
+  const hasRubric = Boolean(d.parsed_rubric);
+  const gradedCount = (d.grading_session?.student_results || []).length;
+  const title = meta.exam_title || d.parsed_rubric?.exam_title || "Untitled Examination";
+  bar.innerHTML = `
+    <div class="topbar-title">
+      <span>📝 ${esc(title)}</span>
+      <code>${esc(state.activeSessionId || "—")}</code>
+    </div>
+    <div class="topbar-chips">
+      <span class="chip ${sheetsCount ? "chip-ok" : ""}">📄 ${sheetsCount} Sheet(s)</span>
+      <span class="chip ${hasRubric ? "chip-ok" : ""}">${hasRubric ? "📋 Rubric Ready ✓" : "📋 Rubric Pending"}</span>
+      <span class="chip ${gradedCount ? "chip-red" : ""}">⚡ ${gradedCount} Graded</span>
+      <span class="chip">🤖 ${esc(state.selectedModel || state.provider)}</span>
+    </div>
+  `;
+}
+
 function renderPage() {
   state.charts.forEach((c) => c.destroy());
   state.charts = [];
+  renderTopbar();
+  const container = $("page-container");
+  if (container) {
+    container.classList.remove("page-fade");
+    void container.offsetWidth;
+    container.classList.add("page-fade");
+  }
   const p = state.currentPage;
   if (p === "upload") return renderUploadPage();
   if (p === "rubric") return renderRubricPage();
@@ -936,16 +966,20 @@ function renderReportsPage() {
       <div class="metric-card"><div class="metric-label">Letter Grade</div><div class="metric-val">${letterGrade(pct)}</div></div>
     </div>
 
-    ${(s.results || []).map((q) => `
+    ${(s.results || []).map((q) => {
+      const ratio = q.max_marks > 0 ? (q.marks_awarded / q.max_marks) : 0;
+      const cls = ratio >= 0.8 ? "score-high" : ratio >= 0.5 ? "score-mid" : "score-low";
+      return `
       <div class="card">
-        <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
-          <strong>Question ${esc(q.question_number)} (Page ${q.page_number || 1})</strong>
-          <strong style="color:var(--red);">${q.marks_awarded} / ${q.max_marks}</strong>
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+          <strong>Question ${esc(q.question_number)} <span class="muted">(Page ${q.page_number || 1})</span></strong>
+          <span class="score-pill ${cls}">${q.marks_awarded} / ${q.max_marks}</span>
         </div>
-        <div class="alert" style="white-space:pre-wrap; background:#f8fafc;">${esc(q.transcription || "(Not attempted)")}</div>
-        <p class="muted" style="margin:6px 0;"><strong>Feedback:</strong> ${esc(q.step_by_step_feedback || "")}</p>
+        <div class="alert" style="white-space:pre-wrap;">${esc(q.transcription || "(Not attempted)")}</div>
+        <p class="muted" style="margin:6px 0 0;"><strong>Feedback:</strong> ${esc(q.step_by_step_feedback || "")}</p>
       </div>
-    `).join("")}
+    `;
+    }).join("")}
   `;
 
   $("rep-student-sel").onchange = (e) => { state.selectedStudentIdx = Number(e.target.value); renderReportsPage(); };

@@ -6,7 +6,7 @@
   <title>upGrad School of Technology — Answer Sheet Grader</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/styles.css" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
 </head>
@@ -14,10 +14,11 @@
   <!-- Auth Gate -->
   <div id="auth-gate" class="auth-gate hidden">
     <div class="auth-card">
+      <div class="auth-accent-bar"></div>
       <div class="auth-header">
         <img src="/upgrad_logo.jpg" alt="upGrad Logo" class="auth-logo" onerror="this.style.display='none'" />
         <div class="brand-title">Answer Sheet Grader</div>
-        <div class="brand-sub">upGrad School of Technology • Faculty Portal</div>
+        <div class="brand-sub">upGrad School of Technology &bull; AI Evaluation Portal</div>
       </div>
 
       <div id="auth-alert" class="alert hidden"></div>
@@ -34,17 +35,18 @@
         <input id="setup-email" type="email" placeholder="admin@university.edu" />
         <label>Password (min 6 chars)</label>
         <input id="setup-pass" type="password" required />
-        <button type="submit" class="btn btn-primary full-width">Create Admin & Sign In</button>
+        <button type="submit" class="btn btn-primary full-width">Create Admin &amp; Sign In</button>
       </form>
 
       <!-- Login Form -->
       <form id="login-form" class="hidden">
-        <h3>🔐 Faculty & Admin Sign In</h3>
+        <h3>🔐 Faculty &amp; Admin Sign In</h3>
+        <p class="muted" style="margin-top:0;">Sign in to access exam sessions, rubrics, and automated evaluation.</p>
         <label>Username <span id="login-user-hint" class="muted"></span></label>
         <input id="login-user" type="text" placeholder="username" autocomplete="username" />
         <label>Password</label>
         <input id="login-pass" type="password" placeholder="••••••••" autocomplete="current-password" required />
-        <button type="submit" class="btn btn-primary full-width">Sign In</button>
+        <button type="submit" class="btn btn-primary full-width">Sign In to Workspace</button>
       </form>
     </div>
   </div>
@@ -61,23 +63,26 @@
       </div>
 
       <div class="user-pill">
-        <div>
-          <strong id="sb-user-name">Faculty</strong>
-          <span id="sb-user-role" class="badge">faculty</span>
+        <div class="user-info">
+          <div class="user-avatar">🎓</div>
+          <div>
+            <strong id="sb-user-name">Faculty</strong>
+            <div><span id="sb-user-role" class="badge">faculty</span></div>
+          </div>
         </div>
         <button id="btn-logout" class="btn btn-sm">Logout</button>
       </div>
 
-      <div class="sb-section">
+      <div class="sb-section sb-box">
         <div class="sb-label">📚 Exam Session</div>
         <select id="session-select"></select>
         <div class="btn-row">
-          <button id="btn-new-session" class="btn btn-sm">+ New Exam</button>
+          <button id="btn-new-session" class="btn btn-sm flex-1">+ New Exam</button>
           <button id="btn-del-session" class="btn btn-sm">🗑️ Delete</button>
         </div>
       </div>
 
-      <div class="sb-section">
+      <div class="sb-section sb-box">
         <div class="sb-label">🤖 AI Engine</div>
         <select id="provider-select">
           <option value="Anthropic Claude">Anthropic Claude</option>
@@ -85,7 +90,7 @@
         </select>
         <input id="api-key-input" type="password" placeholder="Enter API Key (sk-ant-... or AIza...)" />
         <div class="btn-row">
-          <button id="btn-save-key" class="btn btn-sm">💾 Save Key</button>
+          <button id="btn-save-key" class="btn btn-sm flex-1">💾 Save Key</button>
           <button id="btn-clear-key" class="btn btn-sm">🗑️ Clear</button>
         </div>
         <div id="key-status-caption" class="muted tiny"></div>
@@ -95,26 +100,29 @@
       </div>
 
       <nav class="sb-nav" id="sidebar-nav">
-        <button class="nav-btn active" data-page="upload">📤 Upload Documents</button>
-        <button class="nav-btn" data-page="rubric">📋 Rubric Review</button>
-        <button class="nav-btn" data-page="grade">⚡ Auto-Grade Exam</button>
-        <button class="nav-btn" data-page="review">🔍 Manual Review <span id="nav-review-badge" class="pill hidden">0</span></button>
-        <button class="nav-btn" data-page="reports">📑 Student Reports</button>
-        <button class="nav-btn" data-page="analytics">📊 Class Analytics</button>
-        <button class="nav-btn" data-page="downloads">📥 Export & Downloads</button>
-        <button class="nav-btn" data-page="accuracy">🎯 Accuracy Check</button>
-        <button class="nav-btn" data-page="admin">👑 Admin Profile</button>
+        <div class="sb-label" style="padding: 4px 6px 2px;">Workflow</div>
+        <button class="nav-btn active" data-page="upload"><span>📤 Upload Documents</span></button>
+        <button class="nav-btn" data-page="rubric"><span>📋 Rubric Review</span></button>
+        <button class="nav-btn" data-page="grade"><span>⚡ Auto-Grade Exam</span></button>
+        <button class="nav-btn" data-page="review"><span>🔍 Manual Review</span><span id="nav-review-badge" class="pill hidden">0</span></button>
+        <div class="sb-label" style="padding: 10px 6px 2px;">Insights &amp; Admin</div>
+        <button class="nav-btn" data-page="reports"><span>📑 Student Reports</span></button>
+        <button class="nav-btn" data-page="analytics"><span>📊 Class Analytics</span></button>
+        <button class="nav-btn" data-page="downloads"><span>📥 Export &amp; Downloads</span></button>
+        <button class="nav-btn" data-page="accuracy"><span>🎯 Accuracy Check</span></button>
+        <button class="nav-btn" data-page="admin"><span>👑 Admin Profile</span></button>
       </nav>
 
       <div class="sb-footer">
-        <div>DB: <strong id="sb-db-backend">SQLite</strong></div>
-        <div>Session: <code id="sb-session-id">—</code></div>
+        <span class="status-chip"><span class="dot-green"></span> <strong id="sb-db-backend">PostgreSQL</strong></span>
+        <span>ID: <code id="sb-session-id">—</code></span>
       </div>
     </aside>
 
     <main class="main-content">
       <div id="global-toast" class="toast hidden"></div>
-      <div id="page-container"></div>
+      <div id="topbar-context" class="topbar"></div>
+      <div id="page-container" class="page-fade"></div>
     </main>
   </div>
 
