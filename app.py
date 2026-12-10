@@ -19,6 +19,7 @@ from ui.results_page import render_results_page
 from ui.dashboard_page import render_dashboard_page
 from ui.student_reports_page import render_student_reports_page
 from ui.accuracy_page import render_accuracy_page
+from ui.training_page import render_training_page
 from ui.admin_page import render_admin_page
 
 import hmac
@@ -241,6 +242,8 @@ def main():
         render_results_page()
     elif page == 'accuracy':
         render_accuracy_page()
+    elif page == 'training':
+        render_training_page()
     elif page == 'admin_profile':
         render_admin_page()
     else:

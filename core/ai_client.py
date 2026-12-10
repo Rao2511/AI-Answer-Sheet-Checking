@@ -34,10 +34,10 @@ GEMINI_DEFAULT_MODELS = [
 
 
 def is_claude_key(api_key: str, provider: Optional[str] = None) -> bool:
-    """Detects whether the active engine/key belongs to Anthropic Claude or Google Gemini."""
+    """Detects whether the active engine/key belongs to Anthropic Claude."""
     if provider == "Anthropic Claude":
         return True
-    if provider == "Google Gemini":
+    if provider in ("Google Gemini", "Custom Model"):
         return False
     clean = (api_key or "").strip()
     return clean.startswith("sk-ant-")
@@ -58,12 +58,25 @@ def _safe_log(msg: str) -> None:
             pass
 
 
+def _custom_model_cfg() -> dict:
+    try:
+        from core.training import get_training_config
+        return get_training_config(include_secret=True)
+    except Exception:
+        return {}
+
+
 def get_available_models(
     api_key: str,
     provider: Optional[str] = None,
     workspace_id: Optional[str] = None,
 ) -> List[str]:
     """Returns available models based on active provider / API key."""
+    if provider == "Custom Model":
+        cfg = _custom_model_cfg()
+        m = (cfg.get("custom_endpoint_model") or "").strip()
+        return [m] if m else ["custom-trained-model"]
+
     if is_claude_key(api_key, provider):
         try:
             client = _claude_client(api_key, workspace_id)
@@ -77,6 +90,8 @@ def get_available_models(
             _safe_log(f"[AI_CLIENT] Could not dynamically list Claude models: {e}")
         return CLAUDE_MODELS
 
+    cfg = _custom_model_cfg()
+    tuned = (cfg.get("custom_gemini_tuned_model") or "").strip()
     try:
         client = genai.Client(api_key=api_key)
         models = []
@@ -88,10 +103,16 @@ def get_available_models(
                     models.append(clean_name)
         flash_models = [m for m in models if "flash" in m]
         other_models = [m for m in models if "flash" not in m]
-        return flash_models + other_models if models else GEMINI_DEFAULT_MODELS
+        base = flash_models + other_models if models else list(GEMINI_DEFAULT_MODELS)
+        if tuned and tuned not in base:
+            base.insert(0, tuned)
+        return base
     except Exception as e:
         _safe_log(f"[AI_CLIENT] Could not list Gemini models: {e}")
-        return GEMINI_DEFAULT_MODELS
+        base = list(GEMINI_DEFAULT_MODELS)
+        if tuned and tuned not in base:
+            base.insert(0, tuned)
+        return base
 
 
 class TruncatedOutputError(RuntimeError):
@@ -421,6 +442,111 @@ def _call_gemini_multimodal(
     raise RuntimeError(f"Gemini evaluation failed with model(s) {models_to_try}. Errors: {error_summary}")
 
 
+def _call_custom_openai_endpoint(
+    prompt: str,
+    images: List[bytes],
+    response_schema: Type[BaseModel],
+    preferred_model: Optional[str] = None,
+    system_prompt: Optional[str] = None,
+    max_tokens: int = 8192,
+) -> str:
+    """
+    Calls a custom trained OpenAI-compatible multimodal endpoint (e.g. vLLM, Qwen2.5-VL LoRA,
+    RunPod, Modal, or Hugging Face Endpoint) configured in the Model Training tab.
+    """
+    import urllib.request
+
+    cfg = _custom_model_cfg()
+    base_url = (cfg.get("custom_endpoint_url") or "").strip().rstrip("/")
+    if not base_url:
+        raise RuntimeError(
+            "Custom Model endpoint URL is not configured. Set it in the Model Training tab."
+        )
+    url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+    model = (preferred_model or cfg.get("custom_endpoint_model") or "").strip()
+    if not model:
+        raise RuntimeError("Custom Model name is not configured in the Model Training tab.")
+    token = (cfg.get("custom_endpoint_api_key") or "").strip()
+
+    schema_json = json.dumps(_inline_json_refs(response_schema.model_json_schema()), ensure_ascii=False)
+    sys_msg = (
+        (system_prompt or "")
+        + f"\n\nRespond ONLY with valid JSON matching this JSON Schema:\n{schema_json}"
+    ).strip()
+
+    user_content: List[dict] = [{"type": "text", "text": prompt}]
+    for img_bytes in images:
+        b64 = base64.b64encode(img_bytes).decode("utf-8")
+        mime = "image/jpeg" if img_bytes[:2] == b"\xff\xd8" else "image/png"
+        user_content.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:{mime};base64,{b64}"},
+        })
+
+    payload = {
+        "model": model,
+        "temperature": 0.0,
+        "max_tokens": int(max_tokens or 8192),
+        "messages": [
+            {"role": "system", "content": sys_msg},
+            {"role": "user", "content": user_content},
+        ],
+    }
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+
+    choices = body.get("choices") or []
+    if not choices:
+        raise RuntimeError(f"Custom endpoint returned no choices: {body}")
+    raw_text = (choices[0].get("message", {}).get("content") or "").strip()
+    if "{" in raw_text and "}" in raw_text:
+        raw_text = raw_text[raw_text.find("{") : raw_text.rfind("}") + 1]
+    response_schema.model_validate_json(raw_text)
+    return raw_text
+
+
+def test_custom_endpoint(url: str, model_name: str, api_key: str = "") -> Tuple[bool, str]:
+    """Sends a lightweight ping request to an OpenAI-compatible custom endpoint."""
+    import urllib.request
+
+    base = (url or "").strip().rstrip("/")
+    if not base or not (model_name or "").strip():
+        return False, "Endpoint URL and Model Name are required."
+    target = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+    payload = {
+        "model": model_name.strip(),
+        "max_tokens": 12,
+        "temperature": 0.0,
+        "messages": [{"role": "user", "content": "Respond with OK"}],
+    }
+    headers = {"Content-Type": "application/json"}
+    if (api_key or "").strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+    try:
+        req = urllib.request.Request(
+            target,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        msg = (data.get("choices") or [{}])[0].get("message", {}).get("content", "OK")
+        return True, f"Connected to custom model '{model_name.strip()}' ({str(msg)[:40]})."
+    except Exception as e:
+        return False, f"Custom endpoint connection failed: {e}"
+
+
 def generate_content_with_fallback(
     api_key: str,
     prompt: str,
@@ -435,10 +561,20 @@ def generate_content_with_fallback(
     gemini_cache_name: Optional[str] = None,
 ) -> str:
     """
-    Main entry point for structured AI calls (Anthropic Claude or Google Gemini).
+    Main entry point for structured AI calls (Claude, Gemini / Tuned Gemini, or Custom Trained Model).
     The chosen model is pinned so every student in an exam is graded consistently.
     """
     images = images or []
+
+    if provider == "Custom Model":
+        return _call_custom_openai_endpoint(
+            prompt=prompt,
+            images=images,
+            response_schema=response_schema,
+            preferred_model=preferred_model,
+            system_prompt=system_prompt,
+            max_tokens=max_tokens or 8192,
+        )
 
     if is_claude_key(api_key, provider):
         model = preferred_model or "claude-sonnet-4-6"
@@ -480,6 +616,9 @@ def generate_content_with_fallback(
 
 def resolve_model_name(api_key: str, provider: Optional[str], preferred_model: Optional[str]) -> str:
     """Returns the exact model name that generate_content_with_fallback will use."""
+    if provider == "Custom Model":
+        cfg = _custom_model_cfg()
+        return (preferred_model or cfg.get("custom_endpoint_model") or "custom-trained-model").strip()
     if is_claude_key(api_key, provider):
         m = preferred_model or "claude-sonnet-4-6"
         return "claude-sonnet-4-6" if "gemini" in m.lower() else m
@@ -494,9 +633,19 @@ def test_api_connection(
     provider: Optional[str] = None,
 ) -> Tuple[bool, str, List[str]]:
     """
-    Tests whether the selected provider (Claude or Gemini) is reachable and operational.
+    Tests whether the selected provider (Claude, Gemini, or Custom Model) is reachable.
     Returns: (is_success, status_message, list_of_available_models)
     """
+    if provider == "Custom Model":
+        cfg = _custom_model_cfg()
+        m = (model_name or cfg.get("custom_endpoint_model") or "").strip()
+        ok, msg = test_custom_endpoint(
+            cfg.get("custom_endpoint_url", ""),
+            m,
+            (api_key or "").strip() or cfg.get("custom_endpoint_api_key", ""),
+        )
+        return ok, msg, ([m] if m else [])
+
     if not api_key or not api_key.strip():
         return False, "API key is empty.", []
 
@@ -538,7 +687,8 @@ def test_api_connection(
     try:
         client = genai.Client(api_key=api_key.strip())
         models = get_available_models(api_key, provider="Google Gemini")
-        test_m = model_name if (model_name and "gemini" in model_name) else (models[0] if models else "gemini-2.5-flash")
+        is_gemini_m = model_name and ("gemini" in model_name or model_name.startswith("tunedModels/"))
+        test_m = model_name if is_gemini_m else (models[0] if models else "gemini-2.5-flash")
         client.models.generate_content(
             model=test_m,
             contents="Respond with OK",

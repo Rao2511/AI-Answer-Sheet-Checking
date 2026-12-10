@@ -171,14 +171,25 @@ async function bootstrap() {
 }
 
 function updateKeyStatusCaption() {
+  const isCustom = state.provider === "Custom Model";
   const isClaude = state.provider === "Anthropic Claude";
+  const lbl = $("api-key-label");
+  const inp = $("api-key-input");
+  const el = $("key-status-caption");
+  if (isCustom) {
+    if (lbl) lbl.textContent = "🟣 CUSTOM ENDPOINT TOKEN (OPT.)";
+    if (inp) inp.placeholder = "Bearer token (optional)";
+    if (el) {
+      el.textContent = state.keys.custom_ready
+        ? "✓ Custom endpoint configured in Model Training"
+        : "Set URL & Model in 🧠 Model Training tab";
+    }
+    return;
+  }
   const saved = isClaude ? state.keys.claude_saved : state.keys.gemini_saved;
   const ready = isClaude ? state.keys.claude_ready : state.keys.gemini_ready;
-  const lbl = $("api-key-label");
   if (lbl) lbl.textContent = isClaude ? "🔴 CLAUDE API KEY" : "🟢 GEMINI API KEY";
-  const inp = $("api-key-input");
   if (inp) inp.placeholder = isClaude ? "sk-ant-..." : "AIzaSy...";
-  const el = $("key-status-caption");
   if (el) {
     if (saved) el.textContent = `✓ ${isClaude ? "Claude" : "Gemini"} key saved`;
     else if (ready) el.textContent = `✓ Key configured on server`;
@@ -495,6 +506,7 @@ function renderPage() {
   if (p === "analytics") return renderAnalyticsPage();
   if (p === "downloads") return renderDownloadsPage();
   if (p === "accuracy") return renderAccuracyPage();
+  if (p === "training") return renderTrainingPage();
   if (p === "admin") return renderAdminPage();
 }
 
@@ -1440,6 +1452,301 @@ function renderAccuracyPage() {
         </table>
       `;
     } catch (err) { toast(err.message, "error"); }
+  };
+}
+
+// ─── 8b. Model Training & Calibration Tab ────────────────────────────────────
+
+async function renderTrainingPage() {
+  const sid = state.activeSessionId || "";
+  let data;
+  try {
+    data = await api(`/api/training/overview${sid ? `?session_id=${encodeURIComponent(sid)}` : ""}`);
+  } catch (err) {
+    $("page-container").innerHTML = `<div class="page-header"><h1>🧠 Model Training &amp; Calibration</h1></div>
+      <div class="alert alert-error">${esc(err.message)}</div>`;
+    return;
+  }
+
+  const cfg = data.config || {};
+  const stats = data.stats || {};
+  const examples = data.calibration_examples || [];
+  const preview = data.sample_preview || [];
+  const target = stats.recommended_target || 100;
+  const pctReady = Math.min(100, Math.round(((stats.total_samples || 0) / target) * 100));
+  const customActive = Boolean((cfg.custom_endpoint_url && cfg.custom_endpoint_model) || cfg.custom_gemini_tuned_model);
+
+  $("page-container").innerHTML = `
+    <div class="page-header">
+      <h1>🧠 Model Training &amp; Faculty Calibration</h1>
+      <div class="muted">Calibrate AI grading using teacher feedback, export fine-tuning JSONL datasets, or connect your own tuned Gemini / Qwen2.5-VL LoRA model.</div>
+    </div>
+
+    <div class="grid-4" style="margin-bottom:14px;">
+      <div class="metric-card"><div class="metric-label">Verified Samples</div><div class="metric-val">${stats.total_samples || 0}</div></div>
+      <div class="metric-card"><div class="metric-label">Faculty Reviewed</div><div class="metric-val">${stats.reviewed_samples || 0}</div></div>
+      <div class="metric-card"><div class="metric-label">Active Exemplars</div><div class="metric-val">${stats.calibration_count || 0}</div></div>
+      <div class="metric-card"><div class="metric-label">Custom Model</div><div class="metric-val" style="font-size:0.95rem;">${customActive ? "Configured" : "Not Set"}</div></div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+        <strong>Fine-Tuning Dataset Readiness</strong>
+        <span class="muted tiny">${stats.total_samples || 0} / ${target} recommended SFT examples (${pctReady}%)</span>
+      </div>
+      <div class="progress-wrap"><div class="progress-fill" style="width:${pctReady}%;"></div></div>
+      <div class="tiny muted">Current exam session contributes <strong>${stats.session_samples || 0}</strong> graded question-answer sample(s).</div>
+    </div>
+
+    <!-- Section 1: Active In-Context Calibration -->
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+        <div>
+          <h3 style="margin:0;">🎯 Active In-Context Calibration (Zero GPU)</h3>
+          <div class="tiny muted">Injects faculty-verified examples into the grading prompt so the AI matches your strictness and partial-credit rubric style.</div>
+        </div>
+        <div class="btn-row">
+          <button id="tr-sync-btn" class="btn btn-sm">🔄 Sync Reviewed Answers from Current Session</button>
+        </div>
+      </div>
+
+      <label style="display:flex; align-items:center; gap:8px; cursor:pointer; margin:6px 0 12px;">
+        <input id="tr-use-cal" type="checkbox" style="width:16px; height:16px; accent-color:var(--red);" ${cfg.use_calibration_few_shot !== false ? "checked" : ""} />
+        <span>Enable automatic few-shot faculty calibration during grading</span>
+      </label>
+
+      <details class="db-expander" style="margin-bottom:12px;">
+        <summary>➕ Add Manual Calibration Example</summary>
+        <div class="db-expander-body">
+          <form id="tr-add-ex-form">
+            <div class="grid-4">
+              <div><label>Subject</label><input id="ex-subj" placeholder="Physics / Math" /></div>
+              <div><label>Q#</label><input id="ex-qnum" placeholder="1" /></div>
+              <div><label>Type</label>
+                <select id="ex-qtype"><option value="subjective">subjective</option><option value="mathematical">mathematical</option><option value="numerical">numerical</option><option value="mcq">mcq</option></select>
+              </div>
+              <div><label>Teacher Marks / Max</label>
+                <div class="btn-row" style="flex-wrap:nowrap;">
+                  <input id="ex-marks" type="number" step="0.5" value="3.5" required />
+                  <input id="ex-max" type="number" step="0.5" value="5" required />
+                </div>
+              </div>
+            </div>
+            <label>Model Answer (optional)</label>
+            <input id="ex-model" placeholder="Expected answer or key formula" />
+            <label>Student Answer Sample</label>
+            <textarea id="ex-student" rows="2" placeholder="Paste representative handwritten transcription..." required></textarea>
+            <label>Faculty Rationale / Feedback</label>
+            <input id="ex-fb" placeholder="Why these marks were awarded or deducted" />
+            <button type="submit" class="btn btn-primary btn-sm" style="margin-top:10px;">💾 Save Calibration Example</button>
+          </form>
+        </div>
+      </details>
+
+      ${examples.length ? `
+        <table>
+          <thead><tr><th>Subject / Q#</th><th>Student Sample</th><th>Marks</th><th>Rationale</th><th>Action</th></tr></thead>
+          <tbody>
+            ${examples.slice(0, 20).map((ex) => `
+              <tr>
+                <td><strong>${esc(ex.subject || "General")}</strong><br/><span class="muted tiny">Q${esc(ex.question_number || "—")} (${esc(ex.question_type || "subjective")})</span></td>
+                <td style="max-width:260px;">${esc((ex.student_answer || "").slice(0, 110))}${(ex.student_answer || "").length > 110 ? "..." : ""}</td>
+                <td><strong>${ex.teacher_marks} / ${ex.max_marks}</strong></td>
+                <td class="muted tiny">${esc((ex.teacher_feedback || "").slice(0, 100))}</td>
+                <td><button class="btn btn-sm tr-del-ex" data-id="${ex.id}">🗑️</button></td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      ` : `<div class="alert">No calibration examples saved yet. Grade &amp; review an exam, then click <strong>Sync Reviewed Answers</strong> or add an example above.</div>`}
+    </div>
+
+    <!-- Section 2: Supervised Fine-Tuning Dataset & Script Export -->
+    <div class="card">
+      <h3>📦 Export Fine-Tuning Dataset (.jsonl) &amp; Training Script</h3>
+      <p class="muted" style="margin-top:0;">Download verified grading pairs for <strong>Google Gemini Supervised Fine-Tuning</strong> or <strong>Qwen2.5 / OpenAI / Unsloth QLoRA</strong> training on Colab/GPU.</p>
+      <div class="grid-3" style="margin-bottom:12px;">
+        <div>
+          <label>Dataset Format</label>
+          <select id="tr-export-fmt">
+            <option value="gemini">Google Gemini SFT (.jsonl)</option>
+            <option value="openai_qwen">Qwen2.5 / OpenAI / Unsloth Chat (.jsonl)</option>
+          </select>
+        </div>
+        <div>
+          <label>Session Scope</label>
+          <select id="tr-export-scope">
+            <option value="">All Saved Exam Sessions</option>
+            ${sid ? `<option value="${esc(sid)}">Current Session Only (${esc(sid)})</option>` : ""}
+          </select>
+        </div>
+        <div style="align-self:end;">
+          <label style="display:flex; align-items:center; gap:8px; cursor:pointer; margin:0 0 8px;">
+            <input id="tr-reviewed-only" type="checkbox" style="width:16px; height:16px; accent-color:var(--red);" />
+            <span>Human-reviewed only</span>
+          </label>
+        </div>
+      </div>
+      <div class="btn-row">
+        <button id="tr-dl-jsonl" class="btn btn-primary">⬇️ Download Training Dataset (.jsonl)</button>
+        <a href="/api/training/export/script" class="btn">🐍 Download Colab / GPU Training Script (.py)</a>
+      </div>
+
+      ${preview.length ? `
+        <details class="db-expander" style="margin-top:14px;">
+          <summary>👀 Preview Collected Training Samples (${preview.length} shown)</summary>
+          <div class="db-expander-body">
+            <table>
+              <thead><tr><th>Student</th><th>Q#</th><th>Type</th><th>Score</th><th>Verified</th></tr></thead>
+              <tbody>
+                ${preview.map((s) => `
+                  <tr>
+                    <td>${esc(s.student_id)}</td>
+                    <td>Q${esc(s.question_number)}</td>
+                    <td>${esc(s.question_type)}</td>
+                    <td>${s.marks_awarded} / ${s.max_marks}</td>
+                    <td>${s.manually_reviewed ? "✅ Human" : "🤖 AI"}</td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      ` : ""}
+    </div>
+
+    <!-- Section 3: Connect Tuned or Custom Trained Model -->
+    <div class="card">
+      <h3>🚀 Connect Fine-Tuned or Self-Hosted Model</h3>
+      <p class="muted" style="margin-top:0;">Plug in your tuned Gemini model ID or an OpenAI-compatible multimodal endpoint (vLLM, RunPod, Modal, Qwen2.5-VL LoRA).</p>
+      <form id="tr-cfg-form">
+        <div class="grid-2">
+          <div>
+            <label>Google Gemini Tuned Model ID (appears in Gemini Model list)</label>
+            <input id="tr-gem-tuned" value="${esc(cfg.custom_gemini_tuned_model || "")}" placeholder="tunedModels/answer-sheet-grader-v1" />
+          </div>
+          <div>
+            <label>Custom Endpoint URL (for 🟣 Custom Trained Model)</label>
+            <input id="tr-ep-url" value="${esc(cfg.custom_endpoint_url || "")}" placeholder="https://your-vllm-endpoint/v1" />
+          </div>
+        </div>
+        <div class="grid-2">
+          <div>
+            <label>Custom Endpoint Model Name</label>
+            <input id="tr-ep-model" value="${esc(cfg.custom_endpoint_model || "")}" placeholder="Qwen/Qwen2.5-VL-7B-Instruct-LoRA" />
+          </div>
+          <div>
+            <label>Custom Endpoint API Key / Token ${cfg.has_endpoint_key ? "(saved — leave blank to keep)" : "(optional)"}</label>
+            <input id="tr-ep-key" type="password" placeholder="Bearer token..." />
+          </div>
+        </div>
+        <div class="btn-row" style="margin-top:14px;">
+          <button type="submit" class="btn btn-primary">💾 Save Trained Model Settings</button>
+          <button type="button" id="tr-test-ep" class="btn">🔌 Test Custom Endpoint</button>
+        </div>
+        <div id="tr-ep-msg" class="tiny" style="margin-top:8px;"></div>
+      </form>
+    </div>
+  `;
+
+  $("tr-use-cal").onchange = async (e) => {
+    try {
+      await api("/api/training/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ use_calibration_few_shot: e.target.checked }),
+      });
+      toast(e.target.checked ? "Few-shot calibration enabled." : "Few-shot calibration paused.");
+    } catch (err) { toast(err.message, "error"); }
+  };
+
+  $("tr-sync-btn").onclick = async () => {
+    if (!sid) return toast("Select an active exam session first.", "warn");
+    try {
+      const r = await api(`/api/training/calibration/sync/${sid}`, { method: "POST" });
+      toast(r.added ? `Imported ${r.added} reviewed answer(s) into calibration memory!` : "No new manually reviewed answers found in this session.");
+      renderTrainingPage();
+    } catch (err) { toast(err.message, "error"); }
+  };
+
+  $("tr-add-ex-form").onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/training/calibration", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          subject: $("ex-subj").value,
+          question_number: $("ex-qnum").value,
+          question_type: $("ex-qtype").value,
+          model_answer: $("ex-model").value,
+          student_answer: $("ex-student").value,
+          teacher_marks: Number($("ex-marks").value),
+          max_marks: Number($("ex-max").value),
+          teacher_feedback: $("ex-fb").value,
+        }),
+      });
+      toast("Calibration example saved!");
+      renderTrainingPage();
+    } catch (err) { toast(err.message, "error"); }
+  };
+
+  document.querySelectorAll(".tr-del-ex").forEach((b) => {
+    b.onclick = async () => {
+      await api(`/api/training/calibration/${b.dataset.id}`, { method: "DELETE" });
+      toast("Removed calibration example.");
+      renderTrainingPage();
+    };
+  });
+
+  $("tr-dl-jsonl").onclick = () => {
+    const fmt = $("tr-export-fmt").value;
+    const scope = $("tr-export-scope").value;
+    const revOnly = $("tr-reviewed-only").checked ? "true" : "false";
+    const qs = new URLSearchParams({ fmt, reviewed_only: revOnly });
+    if (scope) qs.set("session_id", scope);
+    window.location.href = `/api/training/export/jsonl?${qs.toString()}`;
+  };
+
+  $("tr-cfg-form").onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/training/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          use_calibration_few_shot: $("tr-use-cal").checked,
+          custom_gemini_tuned_model: $("tr-gem-tuned").value,
+          custom_endpoint_url: $("tr-ep-url").value,
+          custom_endpoint_model: $("tr-ep-model").value,
+          custom_endpoint_api_key: $("tr-ep-key").value || null,
+        }),
+      });
+      state.keys.custom_ready = Boolean($("tr-ep-url").value.trim());
+      updateKeyStatusCaption();
+      await refreshModels();
+      toast("Custom model configuration saved!");
+      renderTrainingPage();
+    } catch (err) { toast(err.message, "error"); }
+  };
+
+  $("tr-test-ep").onclick = async () => {
+    const el = $("tr-ep-msg");
+    el.textContent = "Testing custom endpoint...";
+    try {
+      const r = await api("/api/training/test-endpoint", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          custom_endpoint_url: $("tr-ep-url").value,
+          custom_endpoint_model: $("tr-ep-model").value,
+          custom_endpoint_api_key: $("tr-ep-key").value,
+        }),
+      });
+      el.textContent = r.ok ? `✅ ${r.message}` : `❌ ${r.message}`;
+    } catch (err) {
+      el.textContent = `❌ ${err.message}`;
+    }
   };
 }
 

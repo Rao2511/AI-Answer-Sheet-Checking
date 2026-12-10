@@ -119,7 +119,16 @@ def build_grading_system_prompt(rubric: ExamRubric) -> str:
             qp_section += "\n[...question paper truncated...]"
         qp_section += "\n\n"
     instr = (rubric.instructions or "").strip()
-    instructions_section = f"GRADING INSTRUCTIONS FROM FACULTY:\n{instr}\n\n" if instr else ""
+    cal_section = ""
+    try:
+        from core.training import format_calibration_examples_for_prompt
+        cal_section = format_calibration_examples_for_prompt(subject=rubric.subject, limit=5)
+    except Exception:
+        cal_section = ""
+    instructions_section = (
+        (f"GRADING INSTRUCTIONS FROM FACULTY:\n{instr}\n\n" if instr else "")
+        + cal_section
+    )
     return GRADING_SYSTEM_PROMPT.format(
         instructions_section=instructions_section,
         question_paper_section=qp_section,

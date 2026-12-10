@@ -39,6 +39,7 @@ try:
         get_available_models,
         is_claude_key,
         test_api_connection,
+        test_custom_endpoint,
     )
     from core.auth import (
         authenticate_user,
@@ -52,7 +53,9 @@ try:
         set_user_role,
     )
     from core.database import (
+        add_calibration_example,
         delete_all_student_evaluations,
+        delete_calibration_example,
         delete_file,
         delete_saved_api_key,
         delete_session,
@@ -66,6 +69,7 @@ try:
         get_setting,
         init_db,
         list_all_sessions,
+        list_calibration_examples,
         load_full_session,
         save_api_key,
         save_file,
@@ -83,6 +87,14 @@ try:
     from core.report_generator import generate_report_bytes, generate_student_report_card_pdf
     from core.rubric_parser import extract_text_from_file_bytes, parse_rubric_document
     from core.scoring import apply_choice_rules, rubric_warnings
+    from core.training import (
+        collect_training_samples,
+        export_training_jsonl,
+        generate_training_script,
+        get_training_config,
+        save_training_config,
+        sync_reviewed_examples_from_session,
+    )
 except Exception:
     _IMPORT_ERROR = _traceback.format_exc()
     ExamRubric = Any  # type: ignore
@@ -150,6 +162,13 @@ def _current_user(grader_auth_token: Optional[str] = Cookie(default=None)) -> Di
 
 
 def _resolve_api_key(provider: str, provided_key: str = "", username: str = "") -> str:
+    if provider == "Custom Model":
+        cfg = get_training_config(include_secret=True)
+        if (provided_key or "").strip():
+            return provided_key.strip()
+        if (cfg.get("custom_endpoint_api_key") or "").strip():
+            return cfg["custom_endpoint_api_key"].strip()
+        return "custom-endpoint" if (cfg.get("custom_endpoint_url") or "").strip() else ""
     if (provided_key or "").strip():
         return provided_key.strip()
     saved = get_saved_api_key(provider, username)
@@ -245,6 +264,33 @@ class ReviewReq(BaseModel):
     action: str = "override"
 
 
+class TrainingConfigReq(BaseModel):
+    use_calibration_few_shot: Optional[bool] = None
+    custom_gemini_tuned_model: Optional[str] = None
+    custom_endpoint_url: Optional[str] = None
+    custom_endpoint_model: Optional[str] = None
+    custom_endpoint_api_key: Optional[str] = None
+    clear_endpoint_key: bool = False
+
+
+class CalibrationExampleReq(BaseModel):
+    subject: str = ""
+    question_number: str = ""
+    question_type: str = "subjective"
+    question_text: str = ""
+    model_answer: str = ""
+    student_answer: str
+    max_marks: float
+    teacher_marks: float
+    teacher_feedback: str = ""
+
+
+class TestCustomEndpointReq(BaseModel):
+    custom_endpoint_url: str = ""
+    custom_endpoint_model: str = ""
+    custom_endpoint_api_key: str = ""
+
+
 # ─── Health & Auth ───────────────────────────────────────────────────────────
 
 @app.get("/api/health")
@@ -280,6 +326,7 @@ def auth_me(grader_auth_token: Optional[str] = Cookie(default=None)):
     gemini_saved = bool(get_saved_api_key("Google Gemini", uname)) if user else False
     claude_ready = bool(_resolve_api_key("Anthropic Claude", "", uname)) if user else False
     gemini_ready = bool(_resolve_api_key("Google Gemini", "", uname)) if user else False
+    custom_ready = bool(_resolve_api_key("Custom Model", "", uname)) if user else False
 
     is_registered = bool(get_user(uname)) if uname else False
 
@@ -297,6 +344,7 @@ def auth_me(grader_auth_token: Optional[str] = Cookie(default=None)):
             "gemini_saved": gemini_saved,
             "claude_ready": claude_ready,
             "gemini_ready": gemini_ready,
+            "custom_ready": custom_ready,
         },
     }
 
@@ -991,6 +1039,134 @@ async def check_accuracy(
         report["worst"] = worst.to_dict("records")
     report.pop("merged", None)
     return JSONResponse(report)
+
+
+# ─── Model Training & Faculty Calibration ────────────────────────────────────
+
+@app.get("/api/training/overview")
+def training_overview(
+    session_id: Optional[str] = None,
+    user: Dict[str, Any] = Depends(_current_user),
+):
+    cfg = get_training_config(include_secret=False)
+    all_samples = collect_training_samples(session_id=None, reviewed_only=False)
+    session_samples = collect_training_samples(session_id=session_id, reviewed_only=False) if session_id else all_samples
+    reviewed_total = sum(1 for s in all_samples if s.get("manually_reviewed"))
+    examples = list_calibration_examples(limit=100)
+    return {
+        "config": cfg,
+        "stats": {
+            "total_samples": len(all_samples),
+            "session_samples": len(session_samples),
+            "reviewed_samples": reviewed_total,
+            "calibration_count": len(examples),
+            "recommended_target": 100,
+        },
+        "calibration_examples": examples,
+        "sample_preview": session_samples[:12],
+    }
+
+
+@app.put("/api/training/config")
+def update_training_config(
+    req: TrainingConfigReq,
+    user: Dict[str, Any] = Depends(_current_user),
+):
+    cfg = save_training_config(
+        use_calibration_few_shot=req.use_calibration_few_shot,
+        custom_gemini_tuned_model=req.custom_gemini_tuned_model,
+        custom_endpoint_url=req.custom_endpoint_url,
+        custom_endpoint_model=req.custom_endpoint_model,
+        custom_endpoint_api_key=req.custom_endpoint_api_key,
+        clear_endpoint_key=req.clear_endpoint_key,
+    )
+    return {"ok": True, "config": cfg}
+
+
+@app.post("/api/training/calibration/sync/{session_id}")
+def sync_session_calibration(
+    session_id: str,
+    user: Dict[str, Any] = Depends(_current_user),
+):
+    reviewer = user.get("full_name") or user.get("username") or "Faculty"
+    added = sync_reviewed_examples_from_session(session_id, created_by=reviewer)
+    return {"ok": True, "added": added}
+
+
+@app.post("/api/training/calibration")
+def create_calibration_example(
+    req: CalibrationExampleReq,
+    user: Dict[str, Any] = Depends(_current_user),
+):
+    reviewer = user.get("full_name") or user.get("username") or "Faculty"
+    try:
+        row_id = add_calibration_example(
+            student_answer=req.student_answer,
+            max_marks=req.max_marks,
+            teacher_marks=req.teacher_marks,
+            subject=req.subject,
+            question_number=req.question_number,
+            question_type=req.question_type,
+            question_text=req.question_text,
+            model_answer=req.model_answer,
+            teacher_feedback=req.teacher_feedback,
+            created_by=reviewer,
+        )
+        return {"ok": True, "id": row_id}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/api/training/calibration/{example_id}")
+def remove_calibration_example(
+    example_id: int,
+    user: Dict[str, Any] = Depends(_current_user),
+):
+    return {"ok": delete_calibration_example(example_id)}
+
+
+@app.post("/api/training/test-endpoint")
+def test_training_endpoint(
+    req: TestCustomEndpointReq,
+    user: Dict[str, Any] = Depends(_current_user),
+):
+    cfg = get_training_config(include_secret=True)
+    url = (req.custom_endpoint_url or cfg.get("custom_endpoint_url") or "").strip()
+    model = (req.custom_endpoint_model or cfg.get("custom_endpoint_model") or "").strip()
+    key = (req.custom_endpoint_api_key or cfg.get("custom_endpoint_api_key") or "").strip()
+    ok, msg = test_custom_endpoint(url, model, key)
+    return {"ok": ok, "message": msg}
+
+
+@app.get("/api/training/export/jsonl")
+def download_training_jsonl(
+    fmt: str = "gemini",
+    reviewed_only: bool = False,
+    session_id: Optional[str] = None,
+    user: Dict[str, Any] = Depends(_current_user),
+):
+    clean_fmt = "openai_qwen" if fmt == "openai_qwen" else "gemini"
+    data = export_training_jsonl(
+        session_id=(session_id or None),
+        fmt=clean_fmt,
+        reviewed_only=bool(reviewed_only),
+    )
+    fname = f"answer_sheet_sft_{clean_fmt}.jsonl"
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type="application/x-ndjson",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@app.get("/api/training/export/script")
+def download_training_script(user: Dict[str, Any] = Depends(_current_user)):
+    script_bytes = generate_training_script().encode("utf-8")
+    return StreamingResponse(
+        io.BytesIO(script_bytes),
+        media_type="text/x-python",
+        headers={"Content-Disposition": 'attachment; filename="train_grader_model.py"'},
+    )
 
 
 # ─── Static SPA Frontend Serving (Vercel fallback) ───────────────────────────

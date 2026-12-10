@@ -282,6 +282,27 @@ def init_db():
             """
         )
 
+        cursor.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS calibration_examples (
+                id {pk_auto},
+                subject TEXT,
+                question_number TEXT,
+                question_type TEXT,
+                question_text TEXT,
+                model_answer TEXT,
+                student_answer TEXT NOT NULL,
+                max_marks {real_t} NOT NULL,
+                teacher_marks {real_t} NOT NULL,
+                teacher_feedback TEXT,
+                criterion_verdicts_json TEXT,
+                source_session_id TEXT,
+                created_by TEXT,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+
         # Lightweight migrations for older SQLite/Postgres databases
         if pg:
             cursor.execute(
@@ -307,6 +328,7 @@ def init_db():
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_review_log_session ON review_log(session_id);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_batch_jobs_session ON batch_jobs(session_id);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_calibration_subject ON calibration_examples(subject);")
         conn.commit()
 
 
@@ -1086,4 +1108,118 @@ def delete_saved_api_key(provider: str, username: str = "") -> None:
     if username:
         delete_setting(_api_key_setting_name(provider, username))
     delete_setting(_api_key_setting_name(provider, ""))
+
+
+# ─── Calibration / Training Exemplars ────────────────────────────────────────
+
+def add_calibration_example(
+    student_answer: str,
+    max_marks: float,
+    teacher_marks: float,
+    subject: str = "",
+    question_number: str = "",
+    question_type: str = "subjective",
+    question_text: str = "",
+    model_answer: str = "",
+    teacher_feedback: str = "",
+    criterion_verdicts: Optional[List[Dict[str, Any]]] = None,
+    source_session_id: str = "",
+    created_by: str = "Faculty",
+) -> int:
+    """Saves a faculty-verified grading calibration example and returns its row ID."""
+    init_db()
+    clean_ans = (student_answer or "").strip()
+    if not clean_ans:
+        raise ValueError("Student answer text cannot be empty.")
+
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    verdicts_json = json.dumps(criterion_verdicts or [])
+
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        sql = """
+            INSERT INTO calibration_examples (
+                subject, question_number, question_type, question_text, model_answer,
+                student_answer, max_marks, teacher_marks, teacher_feedback,
+                criterion_verdicts_json, source_session_id, created_by, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        if pg:
+            sql += " RETURNING id;"
+        else:
+            sql += ";"
+        _exec(
+            cursor,
+            sql,
+            (
+                (subject or "").strip(),
+                (question_number or "").strip(),
+                (question_type or "subjective").strip(),
+                (question_text or "").strip(),
+                (model_answer or "").strip(),
+                clean_ans,
+                float(max_marks),
+                float(teacher_marks),
+                (teacher_feedback or "").strip(),
+                verdicts_json,
+                (source_session_id or "").strip(),
+                (created_by or "Faculty").strip(),
+                now,
+            ),
+            pg=pg,
+        )
+        row_id = int(cursor.fetchone()["id"]) if pg else int(cursor.lastrowid)
+        conn.commit()
+        return row_id
+
+
+def list_calibration_examples(subject: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
+    """Lists saved calibration examples, prioritizing matching subject first when specified."""
+    init_db()
+    lim = max(1, min(500, int(limit or 100)))
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(
+            cursor,
+            """
+            SELECT id, subject, question_number, question_type, question_text, model_answer,
+                   student_answer, max_marks, teacher_marks, teacher_feedback,
+                   criterion_verdicts_json, source_session_id, created_by, created_at
+            FROM calibration_examples
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (lim,),
+            pg=pg,
+        )
+        rows = [dict(r) for r in cursor.fetchall()]
+
+    clean_subj = (subject or "").strip().lower()
+    if clean_subj:
+        rows.sort(
+            key=lambda r: (0 if (r.get("subject") or "").strip().lower() == clean_subj else 1, -int(r.get("id") or 0))
+        )
+    return rows
+
+
+def delete_calibration_example(example_id: int) -> bool:
+    """Deletes a single calibration example by ID."""
+    init_db()
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(cursor, "DELETE FROM calibration_examples WHERE id = ?", (int(example_id),), pg=pg)
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def clear_calibration_examples() -> int:
+    """Deletes all saved calibration examples."""
+    init_db()
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(cursor, "DELETE FROM calibration_examples", (), pg=pg)
+        conn.commit()
+        return int(cursor.rowcount or 0)
+
 
