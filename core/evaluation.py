@@ -103,6 +103,46 @@ def _pearson(xs: List[float], ys: List[float]) -> float:
     return num / (den_x * den_y) if den_x > 0 and den_y > 0 else 0.0
 
 
+def _flagged_sheets_from_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Aggregates AI vs human grade divergence per student and flags divergent sheets."""
+    per_stu: Dict[str, Dict[str, Any]] = {}
+    for x in rows:
+        sid = str(x["student_id"])
+        rec = per_stu.setdefault(sid, {
+            "student_id": sid,
+            "ai_total": 0.0,
+            "teacher_total": 0.0,
+            "max_total": 0.0,
+            "divergent_questions": 0,
+            "questions_checked": 0,
+        })
+        ai_m = float(x["ai_marks"])
+        t_m = float(x["teacher_marks"])
+        rec["ai_total"] += ai_m
+        rec["teacher_total"] += t_m
+        rec["max_total"] += float(x.get("max_marks") or 0.0)
+        rec["questions_checked"] += 1
+        if abs(ai_m - t_m) >= 1.0 - 1e-9:
+            rec["divergent_questions"] += 1
+
+    flagged = []
+    for rec in per_stu.values():
+        diff = round(rec["ai_total"] - rec["teacher_total"], 2)
+        abs_diff = abs(diff)
+        max_tot = rec["max_total"]
+        pct_gap = round((abs_diff / max_tot * 100.0) if max_tot > 0 else 0.0, 1)
+        if abs_diff >= max(2.0, 0.10 * max_tot) - 1e-9 or rec["divergent_questions"] > 0:
+            rec["ai_total"] = round(rec["ai_total"], 2)
+            rec["teacher_total"] = round(rec["teacher_total"], 2)
+            rec["max_total"] = round(max_tot, 2)
+            rec["diff"] = diff
+            rec["abs_diff"] = round(abs_diff, 2)
+            rec["pct_gap"] = pct_gap
+            flagged.append(rec)
+    flagged.sort(key=lambda r: r["abs_diff"], reverse=True)
+    return flagged
+
+
 def compare(ai_df: Any, teacher_df: Any) -> Dict:
     if pd is not None and isinstance(ai_df, pd.DataFrame) and isinstance(teacher_df, pd.DataFrame):
         merged = ai_df.merge(
@@ -112,7 +152,7 @@ def compare(ai_df: Any, teacher_df: Any) -> Dict:
         )
         unmatched_teacher = len(teacher_df) - len(merged)
         if merged.empty:
-            return {"merged": merged, "n": 0, "unmatched_teacher_rows": unmatched_teacher}
+            return {"merged": merged, "n": 0, "unmatched_teacher_rows": unmatched_teacher, "flagged_sheets": []}
 
         merged["diff"] = merged["ai_marks"] - merged["teacher_marks"]
         merged["abs_diff"] = merged["diff"].abs()
@@ -143,6 +183,8 @@ def compare(ai_df: Any, teacher_df: Any) -> Dict:
         worst = merged.sort_values("abs_diff", ascending=False).head(20)[
             ["student_id", "question_number", "ai_marks", "teacher_marks", "max_marks", "flagged"]
         ]
+        flagged_sheets = _flagged_sheets_from_rows(merged.to_dict("records"))
+        overall["flagged_sheets_count"] = len(flagged_sheets)
         return {
             "n": int(len(merged)),
             "unmatched_teacher_rows": int(unmatched_teacher),
@@ -150,6 +192,7 @@ def compare(ai_df: Any, teacher_df: Any) -> Dict:
             "by_type": by_type,
             "by_question": by_question,
             "worst": worst,
+            "flagged_sheets": flagged_sheets,
             "merged": merged,
         }
 
@@ -174,7 +217,7 @@ def compare(ai_df: Any, teacher_df: Any) -> Dict:
 
     unmatched_teacher = len(t_rows) - len(merged_rows)
     if not merged_rows:
-        return {"merged": [], "n": 0, "unmatched_teacher_rows": unmatched_teacher}
+        return {"merged": [], "n": 0, "unmatched_teacher_rows": unmatched_teacher, "flagged_sheets": []}
 
     def summarise_list(items: List[Dict[str, Any]]) -> Dict[str, Any]:
         n = len(items)
@@ -216,6 +259,8 @@ def compare(ai_df: Any, teacher_df: Any) -> Dict:
     by_type = {k: summarise_list(v) for k, v in by_type_groups.items()}
     by_question = {k: summarise_list(v) for k, v in by_q_groups.items()}
     worst = sorted(merged_rows, key=lambda x: x["abs_diff"], reverse=True)[:20]
+    flagged_sheets = _flagged_sheets_from_rows(merged_rows)
+    overall["flagged_sheets_count"] = len(flagged_sheets)
     return {
         "n": len(merged_rows),
         "unmatched_teacher_rows": int(unmatched_teacher),
@@ -226,5 +271,6 @@ def compare(ai_df: Any, teacher_df: Any) -> Dict:
             {k: x[k] for k in ("student_id", "question_number", "ai_marks", "teacher_marks", "max_marks", "flagged")}
             for x in worst
         ],
+        "flagged_sheets": flagged_sheets,
         "merged": merged_rows,
     }

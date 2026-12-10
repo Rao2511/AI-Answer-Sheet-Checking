@@ -62,6 +62,59 @@ function questionNeedsReview(q) {
   return (q.review_reasons && q.review_reasons.length > 0) || (q.confidence_score ?? 1) < 0.85;
 }
 
+function renderMath(rootEl) {
+  try {
+    if (rootEl && typeof window !== "undefined" && typeof window.renderMathInElement === "function") {
+      window.renderMathInElement(rootEl, {
+        delimiters: [
+          { left: "$$", right: "$$", display: true },
+          { left: "$", right: "$", display: false },
+          { left: "\\(", right: "\\)", display: false },
+          { left: "\\[", right: "\\]", display: true },
+        ],
+        throwOnError: false,
+      });
+    }
+  } catch (_) {}
+}
+
+function questionCropHtml(sid, studentIdx, q) {
+  if (!q || !Array.isArray(q.box_2d) || q.box_2d.length < 4) return "";
+  if (q.box_2d.every((v) => Number(v) === 0)) return "";
+  const url = `/api/sessions/${sid}/students/${studentIdx}/question-crop/${encodeURIComponent(q.question_number)}`;
+  return `
+    <div class="crop-box">
+      <div class="tiny muted">✂️ Extracted Question Region (Page ${q.page_number || 1})</div>
+      <img class="crop-thumb" src="${url}" alt="Question ${esc(q.question_number)} handwritten region" loading="lazy" onerror="this.closest('.crop-box').style.display='none'" />
+    </div>`;
+}
+
+function renderCriteriaHtml(q) {
+  const crits = q.criterion_results || [];
+  if (!crits.length) return "";
+  return `
+    <div class="crit-list">
+      ${crits.map((c) => {
+        const cls = c.verdict === "met" ? "crit-met" : c.verdict === "partially_met" ? "crit-partial" : "crit-not";
+        const lbl = c.verdict === "met" ? "✅ Met" : c.verdict === "partially_met" ? "🟡 Partial" : "❌ Not Met";
+        return `
+          <div class="crit-row">
+            <div>
+              <strong>${esc(c.step_description)}</strong>
+              ${c.evidence ? `<div class="tiny muted">Evidence: "${esc(c.evidence)}"</div>` : ""}
+            </div>
+            <span class="crit-verdict ${cls}">${lbl} (${c.marks_awarded}/${c.allocated_marks})</span>
+          </div>`;
+      }).join("")}
+    </div>`;
+}
+
+function renderDeductionsHtml(q) {
+  const deds = q.deduction_reasons || [];
+  if (!deds.length) return "";
+  return `<div class="tiny" style="color:#991b1b; margin-top:6px;"><strong>Error Notes:</strong> ${deds.map(esc).join(" &bull; ")}</div>`;
+}
+
 // ─── Auth Bootstrapping ──────────────────────────────────────────────────────
 
 async function bootstrap() {
@@ -481,15 +534,15 @@ function renderUploadPage() {
       <div>
         <div class="glass-top-card">
           <h3>📄 Answer Sheets</h3>
-          <p>Upload PDF files — one per student</p>
+          <p>Upload PDFs or phone photos (.pdf, .jpg, .png)</p>
         </div>
         <div class="dropzone" id="dz-sheets">
-          <div class="dropzone-title">Drag and drop student PDFs here</div>
+          <div class="dropzone-title">Drag and drop student sheets or photos here</div>
           <div class="dropzone-bar">
             <button type="button" class="btn btn-sm" id="btn-pick-sheets">⬆️ Upload</button>
-            <span class="dropzone-meta">Multiple files &bull; PDF</span>
+            <span class="dropzone-meta">PDF, JPG, PNG &bull; Auto-deskew</span>
           </div>
-          <input id="up-sheets" type="file" accept=".pdf" multiple class="hidden" />
+          <input id="up-sheets" type="file" accept=".pdf,.jpg,.jpeg,.png,.webp" multiple class="hidden" />
         </div>
         <div id="up-sheets-progress" class="tiny muted"></div>
         <div id="sheet-list" style="margin-top:8px;">
@@ -665,6 +718,7 @@ function renderUploadPage() {
           }),
         });
         box.textContent = `${res.filename} (${res.page_count} page(s)):\n\n${res.transcript}`;
+        renderMath(box);
       } catch (err) {
         box.className = "alert alert-error";
         box.textContent = err.message;
@@ -830,12 +884,19 @@ function renderGradePage() {
     ${(d.rubric_warnings || []).map((w) => `<div class="alert alert-warn">${esc(w)}</div>`).join("")}
 
     <div class="card">
-      <div class="btn-row" style="align-items:center; justify-content:space-between;">
-        <div style="flex:1; min-width:200px;">
+      <div class="btn-row" style="align-items:flex-end; justify-content:space-between;">
+        <div style="flex:1; min-width:180px;">
           <label>Official Exam Total Marks (Scored Out Of)</label>
           <input id="grade-total-input" type="number" step="0.5" value="${rub.total_marks}" />
         </div>
-        <div style="align-self:flex-end;" class="btn-row">
+        <div style="flex:1; min-width:210px;">
+          <label>Grading Passes (Consistency Audit)</label>
+          <select id="grade-passes-sel">
+            <option value="1">1-Pass (Fast Standard)</option>
+            <option value="2">2-Pass Audit (Flags Divergent Scores)</option>
+          </select>
+        </div>
+        <div class="btn-row">
           <button id="btn-recalc-total" class="btn">🔄 Recalculate Total</button>
           <button id="btn-start-grade" class="btn btn-primary">🚀 Start Auto-Grading (${sheets.length} sheets)</button>
         </div>
@@ -893,6 +954,7 @@ function renderGradePage() {
     btn.disabled = true;
     $("grade-progress-wrap").classList.remove("hidden");
     const totalMarks = Number($("grade-total-input").value) || rub.total_marks;
+    const gradingPasses = Number($("grade-passes-sel")?.value || 1);
     let errors = 0;
 
     for (let i = 0; i < sheets.length; i++) {
@@ -909,6 +971,7 @@ function renderGradePage() {
             model_name: state.selectedModel,
             rotation_offset: state.rotations[f.name] || 0,
             exam_total_marks: totalMarks,
+            grading_passes: gradingPasses,
           }),
         });
       } catch (err) {
@@ -984,31 +1047,57 @@ async function renderReviewPage() {
     return;
   }
 
+  const sid = state.activeSessionId;
   const flagged = [];
-  for (const s of students) {
+  const diverged = [];
+  students.forEach((s, stuIdx) => {
+    let sheetAiTotal = 0;
+    let sheetHumanTotal = 0;
+    let sheetDivCount = 0;
     for (const q of (s.results || [])) {
-      if (questionNeedsReview(q)) flagged.push({ student: s, q });
+      if (questionNeedsReview(q)) flagged.push({ student: s, stuIdx, q });
+      const origAi = q.ai_marks !== null && q.ai_marks !== undefined ? Number(q.ai_marks) : Number(q.marks_awarded);
+      const cur = Number(q.marks_awarded);
+      if (q.counted_in_total !== false) {
+        sheetAiTotal += origAi;
+        sheetHumanTotal += cur;
+      }
+      if (q.manually_reviewed && Math.abs(origAi - cur) >= 0.01) {
+        sheetDivCount += 1;
+      }
     }
-  }
+    if (sheetDivCount > 0 || Math.abs(sheetAiTotal - sheetHumanTotal) >= 0.5) {
+      diverged.push({
+        student_name_or_id: s.student_name_or_id,
+        ai_total: sheetAiTotal.toFixed(1),
+        human_total: sheetHumanTotal.toFixed(1),
+        diff: (sheetAiTotal - sheetHumanTotal).toFixed(1),
+        diverged_questions: sheetDivCount,
+      });
+    }
+  });
 
   let logs = [];
-  try { logs = (await api(`/api/sessions/${state.activeSessionId}/review-log`)).logs || []; } catch (_) {}
+  try { logs = (await api(`/api/sessions/${sid}/review-log`)).logs || []; } catch (_) {}
 
   $("page-container").innerHTML = `
     <div class="page-header"><h1>🔍 Manual Review Queue</h1></div>
     ${!flagged.length ? `<div class="alert alert-ok">🎉 No answers are waiting for review.</div>` : `
       <div class="alert alert-warn"><strong>${flagged.length}</strong> answer(s) flagged for faculty review. Original AI marks are preserved for accuracy auditing.</div>
-      ${flagged.map(({ student, q }, idx) => `
+      ${flagged.map(({ student, stuIdx, q }, idx) => `
         <div class="card">
-          <div style="display:flex; justify-content:space-between;">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
             <strong>👤 ${esc(student.student_name_or_id)} — Question ${esc(q.question_number)}</strong>
             <span class="badge">AI Score: ${q.marks_awarded} / ${q.max_marks}</span>
           </div>
           <p class="tiny muted">Why flagged: ${esc((q.review_reasons || ["Low confidence"]).join("; "))}</p>
+          ${questionCropHtml(sid, stuIdx, q)}
           <label>Student Transcription</label>
           <div class="alert" style="white-space:pre-wrap;">${esc(q.transcription || "(blank)")}</div>
           <p class="muted">${esc(q.step_by_step_feedback || "")}</p>
-          <div class="grid-3">
+          ${renderDeductionsHtml(q)}
+          ${renderCriteriaHtml(q)}
+          <div class="grid-3" style="margin-top:8px;">
             <div><label>Final Marks</label><input id="rev-m-${idx}" type="number" step="0.5" min="0" max="${q.max_marks}" value="${q.marks_awarded}" /></div>
             <div><label>Review Note</label><input id="rev-n-${idx}" placeholder="Reason for override / approval" /></div>
             <div style="align-self:flex-end;" class="btn-row">
@@ -1018,6 +1107,26 @@ async function renderReviewPage() {
         </div>
       `).join("")}
     `}
+
+    ${diverged.length ? `
+      <div class="card">
+        <h3>🚩 Flagged Sheets — AI vs Human Grade Divergences (${diverged.length})</h3>
+        <table>
+          <thead><tr><th>Student</th><th>AI Total</th><th>Human Total</th><th>Delta (AI - Human)</th><th>Modified Questions</th></tr></thead>
+          <tbody>
+            ${diverged.map((d) => `
+              <tr>
+                <td><strong>${esc(d.student_name_or_id)}</strong></td>
+                <td>${d.ai_total}</td>
+                <td><strong>${d.human_total}</strong></td>
+                <td><span class="diverge-badge">${Number(d.diff) > 0 ? "+" : ""}${d.diff}</span></td>
+                <td>${d.diverged_questions}</td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      </div>
+    ` : ""}
 
     ${logs.length ? `
       <div class="card">
@@ -1041,12 +1150,13 @@ async function renderReviewPage() {
       </div>
     ` : ""}
   `;
+  renderMath($("page-container"));
 
   document.querySelectorAll(".btn-apply-rev").forEach((b) => {
     b.onclick = async () => {
       const i = b.dataset.idx;
       try {
-        await api(`/api/sessions/${state.activeSessionId}/review`, {
+        await api(`/api/sessions/${sid}/review`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -1077,7 +1187,9 @@ function renderReportsPage() {
   }
 
   if (state.selectedStudentIdx >= students.length) state.selectedStudentIdx = 0;
-  const s = students[state.selectedStudentIdx];
+  const sid = state.activeSessionId;
+  const stuIdx = state.selectedStudentIdx;
+  const s = students[stuIdx];
   const pct = Number(s.percentage || 0);
   const srcFile = s.source_filename || `${s.student_name_or_id}.pdf`;
 
@@ -1088,14 +1200,14 @@ function renderReportsPage() {
         <div>
           <label>Select Student</label>
           <select id="rep-student-sel">
-            ${students.map((st, idx) => `<option value="${idx}" ${idx === state.selectedStudentIdx ? "selected" : ""}>
+            ${students.map((st, idx) => `<option value="${idx}" ${idx === stuIdx ? "selected" : ""}>
               ${esc(st.student_name_or_id)} — ${Number(st.total_marks_awarded).toFixed(1)}/${Number(st.total_max_marks).toFixed(1)} (${Number(st.percentage || 0).toFixed(1)}%)
             </option>`).join("")}
           </select>
         </div>
         <div class="btn-row">
-          <a href="/api/sessions/${state.activeSessionId}/download/report-card/${state.selectedStudentIdx}" class="btn btn-sm">📑 Report Card PDF</a>
-          <a href="/api/sessions/${state.activeSessionId}/download/annotated/${state.selectedStudentIdx}" class="btn btn-sm">📝 Graded Sheet PDF</a>
+          <a href="/api/sessions/${sid}/download/report-card/${stuIdx}" class="btn btn-sm">📑 Report Card PDF</a>
+          <a href="/api/sessions/${sid}/download/annotated/${stuIdx}" class="btn btn-sm">📝 Graded Sheet PDF</a>
           <button id="sr-regrade" class="btn btn-sm">🔄 Re-Grade</button>
           <button id="sr-delete" class="btn btn-sm">🗑️ Delete Report</button>
           <button id="sr-delete-all" class="btn btn-sm">🗑️ Delete All</button>
@@ -1113,18 +1225,27 @@ function renderReportsPage() {
     ${(s.results || []).map((q) => {
       const ratio = q.max_marks > 0 ? (q.marks_awarded / q.max_marks) : 0;
       const cls = ratio >= 0.8 ? "score-high" : ratio >= 0.5 ? "score-mid" : "score-low";
+      const aiOrig = q.ai_marks !== null && q.ai_marks !== undefined ? Number(q.ai_marks) : null;
+      const hasDiv = aiOrig !== null && Math.abs(aiOrig - Number(q.marks_awarded)) >= 0.01;
       return `
       <div class="card">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-          <strong>Question ${esc(q.question_number)} <span class="muted">(Page ${q.page_number || 1})</span></strong>
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
+          <div>
+            <strong>Question ${esc(q.question_number)} <span class="muted">(Page ${q.page_number || 1})</span></strong>
+            ${hasDiv ? `<span class="diverge-badge">⚠️ AI ${aiOrig} → Human ${q.marks_awarded}</span>` : ""}
+          </div>
           <span class="score-pill ${cls}">${q.marks_awarded} / ${q.max_marks}</span>
         </div>
+        ${questionCropHtml(sid, stuIdx, q)}
         <div class="alert" style="white-space:pre-wrap;">${esc(q.transcription || "(Not attempted)")}</div>
         <p class="muted" style="margin:6px 0 0;"><strong>Feedback:</strong> ${esc(q.step_by_step_feedback || "")}</p>
+        ${renderDeductionsHtml(q)}
+        ${renderCriteriaHtml(q)}
       </div>
     `;
     }).join("")}
   `;
+  renderMath($("page-container"));
 
   $("rep-student-sel").onchange = (e) => { state.selectedStudentIdx = Number(e.target.value); renderReportsPage(); };
   $("sr-regrade").onclick = async () => {
@@ -1287,13 +1408,32 @@ function renderAccuracyPage() {
         return;
       }
       const o = r.overall;
+      const fs = r.flagged_sheets || [];
       $("acc-results").innerHTML = `
-        <div class="grid-4" style="margin-bottom:14px;">
+        <div class="grid-5" style="margin-bottom:14px;">
           <div class="metric-card"><div class="metric-label">Matched Answers</div><div class="metric-val">${r.n}</div></div>
           <div class="metric-card"><div class="metric-label">Mean Abs Error</div><div class="metric-val">${o.mean_abs_error}</div></div>
           <div class="metric-card"><div class="metric-label">Within ±1 Mark</div><div class="metric-val">${o.within_1_pct}%</div></div>
           <div class="metric-card"><div class="metric-label">Bias (AI - Teacher)</div><div class="metric-val">${o.bias_ai_minus_teacher}</div></div>
+          <div class="metric-card"><div class="metric-label">Flagged Sheets</div><div class="metric-val" style="color:${fs.length ? 'var(--red)' : 'var(--green)'};">${fs.length}</div></div>
         </div>
+        ${fs.length ? `
+          <h4 style="margin:14px 0 8px;">🚩 Flagged Sheets (AI vs Human Score Divergence)</h4>
+          <table style="margin-bottom:16px;">
+            <thead><tr><th>Student Sheet</th><th>AI Total</th><th>Teacher Total</th><th>Delta (AI - Human)</th><th>Gap %</th><th>Divergent Qs</th></tr></thead>
+            <tbody>${fs.map((s) => `
+              <tr>
+                <td><strong>${esc(s.student_id)}</strong></td>
+                <td>${s.ai_total} / ${s.max_total}</td>
+                <td>${s.teacher_total} / ${s.max_total}</td>
+                <td><span class="diverge-badge">${s.diff > 0 ? "+" : ""}${s.diff}</span></td>
+                <td>${s.pct_gap}%</td>
+                <td>${s.divergent_questions}</td>
+              </tr>`).join("")}
+            </tbody>
+          </table>
+        ` : `<div class="alert alert-ok" style="margin-bottom:12px;">✅ No sheets exceeded the AI vs Human divergence threshold.</div>`}
+        <h4 style="margin:10px 0 8px;">Top Per-Question Discrepancies</h4>
         <table>
           <thead><tr><th>Student</th><th>Q#</th><th>AI Marks</th><th>Teacher Marks</th><th>Max</th></tr></thead>
           <tbody>${(r.worst || []).map((w) => `<tr><td>${esc(w.student_id)}</td><td>${esc(w.question_number)}</td><td>${w.ai_marks}</td><td>${w.teacher_marks}</td><td>${w.max_marks}</td></tr>`).join("")}</tbody>

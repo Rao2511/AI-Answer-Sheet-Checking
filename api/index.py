@@ -79,7 +79,7 @@ try:
     from core.handwriting_ocr import transcribe_handwritten_sheet
     from core.models import ExamRubric, GradingSession
     from core.pdf_annotator import annotate_graded_pdf, find_source_pdf
-    from core.pdf_processor import render_pdf_pages
+    from core.pdf_processor import crop_question_region, normalize_uploaded_sheet_to_pdf, render_pdf_pages
     from core.report_generator import generate_report_bytes, generate_student_report_card_pdf
     from core.rubric_parser import extract_text_from_file_bytes, parse_rubric_document
     from core.scoring import apply_choice_rules, rubric_warnings
@@ -230,6 +230,7 @@ class GradeStudentReq(BaseModel):
     workspace_id: str = ""
     rotation_offset: int = 0
     exam_total_marks: Optional[float] = None
+    grading_passes: int = 1
 
 
 class RecalcTotalReq(BaseModel):
@@ -540,15 +541,22 @@ async def upload_session_file(
     if not raw:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
-    save_file(session_id, file_type, file.filename or "document.pdf", raw)
+    stored_name = file.filename or "document.pdf"
+    if file_type == "answer_sheet":
+        try:
+            raw, stored_name = normalize_uploaded_sheet_to_pdf(raw, stored_name)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Could not preprocess answer sheet image: {e}")
+
+    save_file(session_id, file_type, stored_name, raw)
 
     preview_text = None
     if file_type == "question_paper":
         try:
-            preview_text = extract_text_from_file_bytes(raw, file.filename or "qp.pdf")
+            preview_text = extract_text_from_file_bytes(raw, stored_name)
             save_or_update_session(
                 session_id,
-                question_paper_filename=file.filename,
+                question_paper_filename=stored_name,
                 question_paper_text=preview_text,
             )
         except Exception:
@@ -556,7 +564,7 @@ async def upload_session_file(
 
     return {
         "ok": True,
-        "filename": file.filename,
+        "filename": stored_name,
         "size": len(raw),
         "file_type": file_type,
         "preview_text": (preview_text[:1500] if preview_text else None),
@@ -716,7 +724,7 @@ def grade_single_student(
             provider=req.provider,
             pages_per_request=6,
             attach_images_to_grading=True,
-            grading_passes=1,
+            grading_passes=max(1, min(2, int(req.grading_passes or 1))),
         )
         result.student_name_or_id = label
         result.source_filename = match.name
@@ -894,6 +902,37 @@ def download_annotated(session_id: str, student_idx: int, user: Dict[str, Any] =
         io.BytesIO(ann),
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{safe_name}_Graded_Sheet.pdf"'},
+    )
+
+
+@app.get("/api/sessions/{session_id}/students/{student_idx}/question-crop/{question_number:path}")
+def download_question_crop(
+    session_id: str,
+    student_idx: int,
+    question_number: str,
+    user: Dict[str, Any] = Depends(_current_user),
+):
+    bundle = _load_gs_or_404(session_id)
+    gs: GradingSession = bundle["grading_session"]
+    if student_idx < 0 or student_idx >= len(gs.student_results):
+        raise HTTPException(status_code=404, detail="Student not found.")
+    student = gs.student_results[student_idx]
+    q = next((x for x in student.results if str(x.question_number) == str(question_number)), None)
+    if not q or not q.box_2d or all(v == 0 for v in q.box_2d):
+        raise HTTPException(status_code=404, detail="No cropped region available for this question.")
+
+    pdf_map = {f.name: f.getvalue() for f in bundle.get("answer_sheets", [])}
+    src = find_source_pdf(student, pdf_map)
+    if not src:
+        raise HTTPException(status_code=404, detail="Original answer sheet PDF not found.")
+    try:
+        crop_bytes = crop_question_region(src, q.page_number, q.box_2d)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return StreamingResponse(
+        io.BytesIO(crop_bytes),
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=300"},
     )
 
 

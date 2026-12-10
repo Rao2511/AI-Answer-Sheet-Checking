@@ -135,5 +135,86 @@ def extract_text_from_pdf(pdf_path_or_bytes: Union[str, bytes]) -> str:
     finally:
         if 'doc' in locals():
             doc.close()
-            
+
     return "\n".join(text_content)
+
+
+_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
+
+
+def normalize_uploaded_sheet_to_pdf(raw_bytes: bytes, filename: str) -> tuple:
+    """
+    Converts uploaded phone photos / camera scans into a clean single-page PDF
+    (deskewed, EXIF-rotated, illumination-normalized) so grading, PDF annotation,
+    and region cropping work identically for PDFs and photos.
+    Returns (pdf_bytes, normalized_pdf_filename).
+    """
+    lower = (filename or "").strip().lower()
+    if lower.endswith(".pdf") or not lower.endswith(_IMAGE_EXTENSIONS):
+        return raw_bytes, filename
+
+    from PIL import Image
+    from core.handwriting_ocr import enhance_handwriting_image
+
+    cleaned_jpg = enhance_handwriting_image(raw_bytes, deskew=True, clean_shadows=True)
+    img = Image.open(io.BytesIO(cleaned_jpg)).convert("RGB")
+    w_px, h_px = img.size
+
+    # Fit onto standard 595pt-wide sheet preserving aspect ratio
+    page_w = 595.0
+    page_h = max(200.0, page_w * (h_px / max(1, w_px)))
+
+    doc = fitz.open()
+    try:
+        page = doc.new_page(width=page_w, height=page_h)
+        page.insert_image(fitz.Rect(0, 0, page_w, page_h), stream=cleaned_jpg)
+        pdf_bytes = doc.tobytes(deflate=True)
+    finally:
+        doc.close()
+
+    stem = filename.rsplit(".", 1)[0] if "." in filename else filename
+    return pdf_bytes, f"{stem}.pdf"
+
+
+def crop_question_region(
+    pdf_path_or_bytes: Union[str, bytes],
+    page_number: int,
+    box_2d: List[int],
+    dpi: int = 180,
+    padding: int = 24,
+) -> bytes:
+    """
+    Splits out and returns the cropped JPEG image of a single question block/region
+    given its 1-indexed page number and normalized [ymin, xmin, ymax, xmax] box (0-1000).
+    """
+    from PIL import Image
+    from core.handwriting_ocr import enhance_handwriting_image
+
+    if not box_2d or len(box_2d) < 4 or all(int(v) == 0 for v in box_2d[:4]):
+        raise ValueError("No bounding box available for this question region.")
+
+    ymin, xmin, ymax, xmax = [max(0, min(1000, int(v))) for v in box_2d[:4]]
+    if ymax <= ymin or xmax <= xmin:
+        raise ValueError("Invalid question region bounding box.")
+
+    zoom = dpi / 72.0
+    doc = _get_document(pdf_path_or_bytes)
+    try:
+        idx = max(0, min(len(doc) - 1, int(page_number) - 1))
+        pix = doc[idx].get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+        enhanced = enhance_handwriting_image(pix.tobytes("jpeg"), deskew=True, clean_shadows=True)
+    finally:
+        doc.close()
+
+    img = Image.open(io.BytesIO(enhanced)).convert("RGB")
+    w, h = img.size
+    left = max(0, int((xmin / 1000.0) * w) - padding)
+    top = max(0, int((ymin / 1000.0) * h) - padding)
+    right = min(w, int((xmax / 1000.0) * w) + padding)
+    bottom = min(h, int((ymax / 1000.0) * h) + padding)
+
+    crop = img.crop((left, top, max(left + 10, right), max(top + 10, bottom)))
+    out = io.BytesIO()
+    crop.save(out, format="JPEG", quality=92, optimize=True)
+    return out.getvalue()
+

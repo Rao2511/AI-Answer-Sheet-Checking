@@ -305,6 +305,23 @@ def score_question(
                 if marks > 0:
                     marks = max_marks
 
+    # Symbolic/numeric formula check for mathematical and numerical questions
+    feedback_text = assessment.feedback or ""
+    if q.question_type in (QuestionType.MATHEMATICAL, QuestionType.NUMERICAL) and assessment.attempted:
+        try:
+            from core.math_parser import verify_math_answer
+            math_check = verify_math_answer(transcription, q.model_answer or "")
+            if math_check is not None:
+                if math_check["matched"]:
+                    note = f"Symbolic formula verification confirmed equivalence ({math_check['student_expr']})."
+                    feedback_text = f"{feedback_text} {note}".strip() if feedback_text else note
+                elif abs(marks - max_marks) < 0.01 and max_marks > 0:
+                    review_reasons.append(
+                        f"Symbolic check mismatch: student '{math_check['student_expr']}' vs model '{math_check['model_expr']}'."
+                    )
+        except Exception:
+            pass
+
     if not assessment.attempted and segs:
         review_reasons.append("AI marked as not attempted, but handwriting was linked to it.")
     if assessment.needs_human_review:
@@ -318,7 +335,7 @@ def score_question(
         max_marks=max_marks,
         is_correct=abs(marks - max_marks) < 0.01 and max_marks > 0,
         attempted=bool(assessment.attempted),
-        step_by_step_feedback=assessment.feedback or "",
+        step_by_step_feedback=feedback_text,
         deduction_reasons=list(assessment.deduction_reasons or []),
         criterion_results=crit_results,
         review_reasons=review_reasons,

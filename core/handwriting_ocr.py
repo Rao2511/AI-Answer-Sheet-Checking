@@ -7,11 +7,112 @@ Provides:
 - Formula & mathematical symbol preservation
 """
 import io
-from typing import List, Optional
-from PIL import Image, ImageEnhance, ImageOps
+import math
+from typing import List, Optional, Tuple
+from PIL import Image, ImageChops, ImageEnhance, ImageFilter, ImageOps
 from google import genai
 from google.genai import types
 from core.ai_client import generate_content_with_fallback
+
+
+def clean_illumination_shadows(img: Image.Image, strength: float = 0.7) -> Image.Image:
+    """
+    Removes uneven camera/scanner lighting and paper shadows using local
+    background estimation so faint ink on phone photos stays sharp on white paper.
+    """
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    if w < 32 or h < 32:
+        return rgb
+    sw = max(24, w // 6)
+    sh = max(24, h // 6)
+    bg = (
+        rgb.resize((sw, sh), Image.BILINEAR)
+        .filter(ImageFilter.GaussianBlur(radius=max(6, min(sw, sh) // 8)))
+        .resize((w, h), Image.BILINEAR)
+    )
+    flattened = ImageChops.invert(ImageChops.subtract(bg, rgb))
+    if strength >= 0.99:
+        return flattened
+    return Image.blend(rgb, flattened, max(0.0, min(1.0, strength)))
+
+
+def _estimate_skew_angle(img: Image.Image, max_angle: float = 10.0) -> float:
+    """
+    Estimates tilt angle (degrees) via horizontal projection variance over sampled
+    ink coordinates on a downscaled luminance map. Returns 0.0 if straight or blank.
+    """
+    gray = ImageOps.autocontrast(img.convert("L"), cutoff=1)
+    w, h = gray.size
+    target_w = min(180, max(60, w))
+    scale = target_w / max(1, w)
+    target_h = max(40, int(h * scale))
+    small = gray.resize((target_w, target_h), Image.BILINEAR)
+    px = list(small.getdata())
+    if not px:
+        return 0.0
+
+    # Threshold darker-than-paper pixels; downsample evenly if very dense
+    threshold = min(215, max(80, int(sum(px) / len(px)) - 22))
+    cx, cy = target_w / 2.0, target_h / 2.0
+    ink_pts = []
+    for idx, val in enumerate(px):
+        if val < threshold:
+            ink_pts.append((idx % target_w - cx, idx // target_w - cy))
+    if len(ink_pts) < 40:
+        return 0.0
+    if len(ink_pts) > 1600:
+        step = max(1, len(ink_pts) // 1600)
+        ink_pts = ink_pts[::step]
+
+    def score_for(deg: float) -> float:
+        rad = math.radians(deg)
+        s_val, c_val = math.sin(rad), math.cos(rad)
+        bins = {}
+        for x, y in ink_pts:
+            yr = int((x * s_val + y * c_val) * 0.5)
+            bins[yr] = bins.get(yr, 0) + 1
+        return float(sum(c * c for c in bins.values()))
+
+    zero_score = score_for(0.0)
+    best_angle = 0.0
+    best_score = zero_score
+
+    # Coarse sweep (-10..+10 deg) then fine 0.5 deg refinement around peak
+    coarse = [float(a) for a in range(-int(max_angle), int(max_angle) + 1)]
+    for a in coarse:
+        sc = score_for(a)
+        if sc > best_score:
+            best_score = sc
+            best_angle = a
+
+    peak = best_angle
+    for offset in (-0.75, -0.5, -0.25, 0.25, 0.5, 0.75):
+        a = peak + offset
+        if abs(a) <= max_angle:
+            sc = score_for(a)
+            if sc > best_score:
+                best_score = sc
+                best_angle = a
+
+    if abs(best_angle) < 0.8 or best_score <= zero_score * 1.03:
+        return 0.0
+    # Positive y_rot projection shift means rotating image by -best_angle levels lines
+    return round(-best_angle, 2)
+
+
+def deskew_image(img: Image.Image, max_angle: float = 10.0) -> Tuple[Image.Image, float]:
+    """Automatically straightens skewed scans or tilted phone photos with white border fill."""
+    angle = _estimate_skew_angle(img, max_angle=max_angle)
+    if abs(angle) < 0.8:
+        return img, 0.0
+    rotated = img.rotate(
+        angle,
+        resample=Image.BICUBIC,
+        expand=False,
+        fillcolor=(255, 255, 255),
+    )
+    return rotated, angle
 
 
 def enhance_handwriting_image(
@@ -19,30 +120,38 @@ def enhance_handwriting_image(
     contrast_boost: float = 1.18,
     sharpness_boost: float = 1.2,
     auto_contrast_cutoff: float = 0.5,
+    deskew: bool = True,
+    clean_shadows: bool = True,
 ) -> bytes:
     """
-    Enhances scanned student answer sheet images to make handwritten pen/pencil strokes
-    darker, crisper, and higher contrast against paper backgrounds.
+    Preprocesses scanned sheets or phone photos:
+    - Fixes EXIF camera orientation
+    - Deskews tilted handwriting/text lines
+    - Normalizes uneven lighting/shadows
+    - Boosts ink contrast and stroke sharpness
     """
     try:
         img = Image.open(io.BytesIO(img_bytes))
-        
-        # Ensure RGB mode
-        if img.mode != 'RGB':
-            img = img.convert('RGB')
+        img = ImageOps.exif_transpose(img)
 
-        # 1. Dynamic range stretching (makes light paper white and faint ink dark)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+
+        if deskew:
+            img, _ = deskew_image(img)
+
+        if clean_shadows:
+            img = clean_illumination_shadows(img, strength=0.68)
+
+        # Dynamic range stretching (makes paper crisp white and faint ink dark)
         img = ImageOps.autocontrast(img, cutoff=auto_contrast_cutoff)
 
-        # 2. Contrast boost (darkens ink strokes)
-        enhancer_contrast = ImageEnhance.Contrast(img)
-        img = enhancer_contrast.enhance(contrast_boost)
+        # Contrast boost (darkens ink strokes)
+        img = ImageEnhance.Contrast(img).enhance(contrast_boost)
 
-        # 3. Sharpness boost (clarifies cursive loops and fine math strokes)
-        enhancer_sharp = ImageEnhance.Sharpness(img)
-        img = enhancer_sharp.enhance(sharpness_boost)
+        # Sharpness boost (clarifies cursive loops and fine math strokes)
+        img = ImageEnhance.Sharpness(img).enhance(sharpness_boost)
 
-        # Output high-quality JPEG
         out = io.BytesIO()
         img.save(out, format="JPEG", quality=95, optimize=True)
         return out.getvalue()

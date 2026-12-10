@@ -89,6 +89,9 @@ def render_accuracy_page():
     st.dataframe(pd.DataFrame(report["by_type"]).T, use_container_width=True)
     st.markdown("#### By question")
     st.dataframe(pd.DataFrame(report["by_question"]).T, use_container_width=True)
+    if report.get("flagged_sheets"):
+        st.markdown("#### 🚩 Flagged Sheets (AI vs Human Score Divergence)")
+        st.dataframe(report["flagged_sheets"], hide_index=True, use_container_width=True)
     st.markdown("#### Largest disagreements")
     st.dataframe(report["worst"], hide_index=True, use_container_width=True)
 
