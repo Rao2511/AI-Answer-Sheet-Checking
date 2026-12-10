@@ -137,11 +137,12 @@ def require_login() -> bool:
             st.session_state["auth_mode"] = "local_accounts"
         return True
 
-    from core.auth import authenticate_user, count_users, create_user, ensure_admin_from_env
+    from core.auth import authenticate_user, count_users, create_user, ensure_admin_from_env, get_registration_settings
 
     ensure_admin_from_env()
     n_users = count_users()
     expected = _get_setting("APP_PASSWORD")
+    reg_cfg = get_registration_settings(include_secret=True)
 
     if n_users == 0 and not expected and _get_setting("ALLOW_NO_PASSWORD") == "1":
         st.session_state["auth_mode"] = "local_dev"
@@ -178,23 +179,56 @@ def require_login() -> bool:
                         except Exception as e:
                             st.error(str(e))
         else:
-            st.title("🔐 Faculty Sign In")
-            st.markdown("Sign in with your faculty account to access upGrad School of Technology Answer Sheet Grader.")
-            with st.form("faculty_login_form"):
-                username = st.text_input("Username", placeholder="username")
-                pwd = st.text_input("Password", type="password")
-                submitted = st.form_submit_button("🔓 Sign In", type="primary", use_container_width=True)
-                if submitted:
-                    user = authenticate_user(username, pwd)
-                    if user:
-                        st.session_state["authenticated"] = True
-                        st.session_state["auth_mode"] = "local_accounts"
-                        st.session_state["authenticated_user"] = user["full_name"]
-                        st.session_state["authenticated_username"] = user["username"]
-                        st.session_state["authenticated_role"] = user["role"]
-                        st.rerun()
-                    else:
-                        st.error("Invalid username or password, or account is disabled.")
+            st.title("🔐 Faculty Portal")
+            st.markdown("Sign in or create your own login credentials for Answer Sheet Grader.")
+            if reg_cfg["allow_self_signup"]:
+                tab_in, tab_up = st.tabs(["🔐 Sign In", "➕ Create Account"])
+            else:
+                tab_in = st.container()
+                tab_up = None
+
+            with tab_in:
+                with st.form("faculty_login_form"):
+                    username = st.text_input("Username", placeholder="username")
+                    pwd = st.text_input("Password", type="password")
+                    submitted = st.form_submit_button("🔓 Sign In", type="primary", use_container_width=True)
+                    if submitted:
+                        user = authenticate_user(username, pwd)
+                        if user:
+                            st.session_state["authenticated"] = True
+                            st.session_state["auth_mode"] = "local_accounts"
+                            st.session_state["authenticated_user"] = user["full_name"]
+                            st.session_state["authenticated_username"] = user["username"]
+                            st.session_state["authenticated_role"] = user["role"]
+                            st.rerun()
+                        else:
+                            st.error("Invalid username or password, or account is disabled.")
+
+            if tab_up is not None:
+                with tab_up:
+                    with st.form("universal_register_form"):
+                        r_name = st.text_input("Full Name", placeholder="Prof. Sharma")
+                        r_user = st.text_input("Username (min 3 chars, no spaces)", placeholder="prof_sharma")
+                        r_email = st.text_input("Email (optional)", placeholder="sharma@university.edu")
+                        r_pw1 = st.text_input("Password (min 6 chars)", type="password")
+                        r_pw2 = st.text_input("Confirm Password", type="password")
+                        r_inv = st.text_input("Registration Invite Code", type="password") if reg_cfg["requires_invite_code"] else ""
+                        if st.form_submit_button("➕ Create Account & Sign In", type="primary", use_container_width=True):
+                            if r_pw1 != r_pw2:
+                                st.error("Passwords do not match.")
+                            elif reg_cfg["requires_invite_code"] and not hmac.compare_digest((r_inv or "").strip(), reg_cfg.get("invite_code") or ""):
+                                st.error("Invalid or missing registration invite code.")
+                            else:
+                                try:
+                                    user = create_user(r_user, r_pw1, r_name, email=r_email, role="faculty")
+                                    st.session_state["authenticated"] = True
+                                    st.session_state["auth_mode"] = "local_accounts"
+                                    st.session_state["authenticated_user"] = user["full_name"]
+                                    st.session_state["authenticated_username"] = user["username"]
+                                    st.session_state["authenticated_role"] = user["role"]
+                                    st.rerun()
+                                except Exception as e:
+                                    st.error(str(e))
 
         if expected:
             with st.expander("Or sign in with shared Access Password", expanded=(n_users == 0)):

@@ -46,8 +46,10 @@ try:
         change_own_password,
         count_users,
         create_user,
+        get_registration_settings,
         get_user,
         list_users,
+        save_registration_settings,
         update_user_password,
         set_user_active,
         set_user_role,
@@ -291,6 +293,20 @@ class TestCustomEndpointReq(BaseModel):
     custom_endpoint_api_key: str = ""
 
 
+class RegisterReq(BaseModel):
+    username: str
+    full_name: str
+    email: str = ""
+    password: str
+    invite_code: str = ""
+
+
+class RegistrationSettingsReq(BaseModel):
+    allow_self_signup: Optional[bool] = None
+    invite_code: Optional[str] = None
+    clear_invite_code: bool = False
+
+
 # ─── Health & Auth ───────────────────────────────────────────────────────────
 
 @app.get("/api/health")
@@ -302,6 +318,23 @@ def health():
         return {"ok": True, "backend": get_database_backend(), "vercel": bool(os.getenv("VERCEL"))}
     except Exception:
         return JSONResponse(status_code=500, content={"ok": False, "runtime_error": _traceback.format_exc()})
+
+
+def _issue_session_cookie(response: Response, user_profile: Dict[str, Any]) -> None:
+    token = _sign_token({
+        "username": user_profile["username"],
+        "full_name": user_profile.get("full_name", user_profile["username"]),
+        "role": user_profile.get("role", "faculty"),
+        "exp": int(time.time()) + 86400 * 7,
+    })
+    response.set_cookie(
+        key=_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=bool(os.getenv("VERCEL")),
+        max_age=86400 * 7,
+    )
 
 
 @app.get("/api/auth/me")
@@ -316,6 +349,7 @@ def auth_me(grader_auth_token: Optional[str] = Cookie(default=None)):
     allow_no_pw = os.getenv("ALLOW_NO_PASSWORD", "").strip() == "1"
     app_pw_enabled = bool((os.getenv("APP_PASSWORD") or "").strip())
     has_users = count_users() > 0
+    reg_cfg = get_registration_settings(include_secret=False)
 
     user = _verify_token(grader_auth_token)
     if allow_no_pw and not user:
@@ -336,6 +370,8 @@ def auth_me(grader_auth_token: Optional[str] = Cookie(default=None)):
         "is_registered_user": is_registered,
         "needs_setup": (not has_users) and (not app_pw_enabled) and (not allow_no_pw),
         "has_users": has_users,
+        "allow_self_signup": reg_cfg["allow_self_signup"],
+        "requires_invite_code": reg_cfg["requires_invite_code"],
         "app_password_enabled": app_pw_enabled,
         "backend": stats["backend"],
         "stats": stats,
@@ -365,20 +401,42 @@ def setup_admin(req: SetupAdminReq, response: Response):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    token = _sign_token({
-        "username": profile["username"],
-        "full_name": profile["full_name"],
-        "role": "admin",
-        "exp": int(time.time()) + 86400 * 7,
-    })
-    response.set_cookie(
-        key=_COOKIE_NAME,
-        value=token,
-        httponly=True,
-        samesite="lax",
-        secure=bool(os.getenv("VERCEL")),
-        max_age=86400 * 7,
-    )
+    _issue_session_cookie(response, profile)
+    return {"user": profile}
+
+
+@app.post("/api/auth/register")
+def register_user(req: RegisterReq, response: Response):
+    """Universal self-service login credential creation endpoint."""
+    init_db()
+    reg_cfg = get_registration_settings(include_secret=True)
+    user_count = count_users()
+
+    if user_count > 0:
+        if not reg_cfg["allow_self_signup"]:
+            raise HTTPException(
+                status_code=403,
+                detail="Self-registration is currently disabled by the administrator.",
+            )
+        if reg_cfg["requires_invite_code"]:
+            expected = reg_cfg.get("invite_code") or ""
+            provided = (req.invite_code or "").strip()
+            if not provided or not hmac.compare_digest(provided, expected):
+                raise HTTPException(status_code=403, detail="Invalid or missing registration invite code.")
+
+    assigned_role = "admin" if user_count == 0 else "faculty"
+    try:
+        profile = create_user(
+            username=req.username,
+            password=req.password,
+            full_name=req.full_name,
+            email=req.email,
+            role=assigned_role,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    _issue_session_cookie(response, profile)
     return {"user": profile}
 
 
@@ -399,20 +457,7 @@ def login(req: LoginReq, response: Response):
     if not user_profile:
         raise HTTPException(status_code=401, detail="Invalid username or password.")
 
-    token = _sign_token({
-        "username": user_profile["username"],
-        "full_name": user_profile.get("full_name", user_profile["username"]),
-        "role": user_profile.get("role", "faculty"),
-        "exp": int(time.time()) + 86400 * 7,
-    })
-    response.set_cookie(
-        key=_COOKIE_NAME,
-        value=token,
-        httponly=True,
-        samesite="lax",
-        secure=bool(os.getenv("VERCEL")),
-        max_age=86400 * 7,
-    )
+    _issue_session_cookie(response, user_profile)
     return {"user": user_profile}
 
 
@@ -447,7 +492,27 @@ def _require_admin(user: Dict[str, Any] = Depends(_current_user)) -> Dict[str, A
 
 @app.get("/api/admin/users")
 def admin_list_users(user: Dict[str, Any] = Depends(_require_admin)):
-    return {"users": list_users()}
+    return {
+        "users": list_users(),
+        "registration": get_registration_settings(include_secret=False),
+    }
+
+
+@app.get("/api/admin/registration-settings")
+def admin_get_registration_settings(user: Dict[str, Any] = Depends(_require_admin)):
+    return get_registration_settings(include_secret=False)
+
+
+@app.put("/api/admin/registration-settings")
+def admin_save_registration_settings(
+    req: RegistrationSettingsReq,
+    user: Dict[str, Any] = Depends(_require_admin),
+):
+    return save_registration_settings(
+        allow_self_signup=req.allow_self_signup,
+        invite_code=req.invite_code,
+        clear_invite_code=req.clear_invite_code,
+    )
 
 
 @app.post("/api/admin/users")

@@ -12,8 +12,10 @@ from core.auth import (
     change_own_password,
     create_user,
     delete_user,
+    get_registration_settings,
     get_user,
     list_users,
+    save_registration_settings,
     set_user_active,
     set_user_role,
     update_user_password,
@@ -178,6 +180,33 @@ def render_admin_page():
                             st.error(str(e))
 
     with tab_add:
+        reg_cfg = get_registration_settings(include_secret=False)
+        with st.form("admin_reg_policy_form"):
+            st.markdown("##### 🌐 Universal Self-Registration Settings")
+            allow_signup = st.checkbox(
+                "Allow any user to create login credentials from the Sign In screen",
+                value=reg_cfg["allow_self_signup"],
+            )
+            inv_code = st.text_input(
+                "Optional Invite Code (leave blank to allow open signup)",
+                placeholder="Required only if set",
+            )
+            col_rp1, col_rp2 = st.columns(2)
+            with col_rp1:
+                if st.form_submit_button("💾 Save Registration Policy", use_container_width=True):
+                    save_registration_settings(
+                        allow_self_signup=allow_signup,
+                        invite_code=inv_code.strip() or None,
+                    )
+                    st.success("Registration policy updated.")
+                    st.rerun()
+            with col_rp2:
+                if st.form_submit_button("🗑️ Clear Invite Code", use_container_width=True):
+                    save_registration_settings(clear_invite_code=True)
+                    st.success("Invite code cleared.")
+                    st.rerun()
+
+        st.divider()
         with st.form("admin_create_user_form"):
             c_name = st.text_input("Full Name", placeholder="e.g. Prof. Sharma")
             c_email = st.text_input("Email (optional)", placeholder="sharma@upgrad.com")

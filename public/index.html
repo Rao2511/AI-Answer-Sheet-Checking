@@ -41,6 +41,12 @@
         <button type="submit" class="btn btn-primary full-width">Create Admin &amp; Sign In</button>
       </form>
 
+      <!-- Auth Mode Switcher (Sign In / Create Account) -->
+      <div id="auth-tabs" class="btn-row hidden" style="margin-bottom:14px;">
+        <button type="button" id="tab-login" class="btn btn-sm flex-1" style="margin-top:0; border:1.5px solid var(--red);">🔐 Sign In</button>
+        <button type="button" id="tab-register" class="btn btn-sm flex-1" style="margin-top:0;">➕ Create Account</button>
+      </div>
+
       <!-- Login Form -->
       <form id="login-form" class="hidden">
         <h3>🔐 Faculty &amp; Admin Sign In</h3>
@@ -49,6 +55,27 @@
         <label>Password</label>
         <input id="login-pass" type="password" placeholder="••••••••" autocomplete="current-password" required />
         <button type="submit" class="btn btn-primary full-width">Sign In</button>
+      </form>
+
+      <!-- Universal Self-Registration Form -->
+      <form id="register-form" class="hidden">
+        <h3>📝 Create Login Credentials</h3>
+        <p class="muted" style="margin-top:0;">Register a new user account to access Answer Sheet Grader.</p>
+        <label>Full Name</label>
+        <input id="reg-name" type="text" placeholder="Prof. Sharma" required />
+        <label>Username (min 3 chars, no spaces)</label>
+        <input id="reg-user" type="text" placeholder="prof_sharma" autocomplete="username" minlength="3" required />
+        <label>Email (optional)</label>
+        <input id="reg-email" type="email" placeholder="sharma@university.edu" autocomplete="email" />
+        <label>Password (min 6 chars)</label>
+        <input id="reg-pass" type="password" placeholder="••••••••" autocomplete="new-password" minlength="6" required />
+        <label>Confirm Password</label>
+        <input id="reg-pass2" type="password" placeholder="••••••••" autocomplete="new-password" minlength="6" required />
+        <div id="reg-invite-wrap" class="hidden">
+          <label>Registration Invite Code</label>
+          <input id="reg-invite" type="text" placeholder="Enter institutional invite code" />
+        </div>
+        <button type="submit" class="btn btn-primary full-width">Create Account &amp; Sign In</button>
       </form>
     </div>
   </div>

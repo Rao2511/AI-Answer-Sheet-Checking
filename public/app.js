@@ -129,10 +129,15 @@ async function bootstrap() {
       $("auth-gate").classList.remove("hidden");
       if (info.needs_setup) {
         $("setup-form").classList.remove("hidden");
+        if ($("auth-tabs")) $("auth-tabs").classList.add("hidden");
         $("login-form").classList.add("hidden");
+        if ($("register-form")) $("register-form").classList.add("hidden");
       } else {
         $("setup-form").classList.add("hidden");
-        $("login-form").classList.remove("hidden");
+        const canSignup = info.allow_self_signup !== false;
+        if ($("auth-tabs")) $("auth-tabs").classList.toggle("hidden", !canSignup);
+        if ($("reg-invite-wrap")) $("reg-invite-wrap").classList.toggle("hidden", !info.requires_invite_code);
+        switchAuthTab("login");
         $("login-user-hint").textContent = info.app_password_enabled && !info.has_users ? "(optional for shared password)" : "";
       }
       return;
@@ -312,6 +317,50 @@ $("login-form").addEventListener("submit", async (e) => {
     $("auth-alert").className = "alert alert-error";
   }
 });
+
+function switchAuthTab(mode) {
+  const isReg = mode === "register";
+  if ($("login-form")) $("login-form").classList.toggle("hidden", isReg);
+  if ($("register-form")) $("register-form").classList.toggle("hidden", !isReg);
+  if ($("tab-login")) $("tab-login").style.border = isReg ? "1px solid var(--border)" : "1.5px solid var(--red)";
+  if ($("tab-register")) $("tab-register").style.border = isReg ? "1.5px solid var(--red)" : "1px solid var(--border)";
+  if ($("auth-alert")) $("auth-alert").classList.add("hidden");
+}
+
+if ($("tab-login")) $("tab-login").addEventListener("click", () => switchAuthTab("login"));
+if ($("tab-register")) $("tab-register").addEventListener("click", () => switchAuthTab("register"));
+
+if ($("register-form")) {
+  $("register-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const p1 = $("reg-pass").value;
+    const p2 = $("reg-pass2").value;
+    if (p1 !== p2) {
+      $("auth-alert").textContent = "Password and confirmation do not match.";
+      $("auth-alert").className = "alert alert-error";
+      return;
+    }
+    try {
+      await api("/api/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          full_name: $("reg-name").value,
+          username: $("reg-user").value,
+          email: $("reg-email").value,
+          password: p1,
+          invite_code: $("reg-invite") ? $("reg-invite").value : "",
+        }),
+      });
+      $("auth-alert").classList.add("hidden");
+      $("register-form").reset();
+      await bootstrap();
+    } catch (err) {
+      $("auth-alert").textContent = err.message;
+      $("auth-alert").className = "alert alert-error";
+    }
+  });
+}
 
 $("btn-logout").addEventListener("click", async () => {
   await api("/api/auth/logout", { method: "POST" });
@@ -1755,10 +1804,12 @@ async function renderTrainingPage() {
 async function renderAdminPage() {
   const isAdmin = state.user?.role === "admin";
   let users = [];
+  let regCfg = { allow_self_signup: true, requires_invite_code: false };
   if (isAdmin) {
     try {
       const data = await api("/api/admin/users");
       users = data.users || [];
+      if (data.registration) regCfg = data.registration;
     } catch (err) {
       toast(err.message, "error");
     }
@@ -1806,6 +1857,27 @@ async function renderAdminPage() {
     </div>
 
     ${isAdmin ? `
+      <div class="card">
+        <h3>🌐 Universal Login &amp; Self-Registration Settings</h3>
+        <p class="muted" style="margin-top:0;">Control whether anyone visiting the login portal can create their own faculty login credentials.</p>
+        <form id="adm-reg-form">
+          <label style="display:flex; align-items:center; gap:8px; cursor:pointer; margin:8px 0 12px;">
+            <input id="adm-self-signup" type="checkbox" style="width:16px; height:16px; accent-color:var(--red);" ${regCfg.allow_self_signup !== false ? "checked" : ""} />
+            <span>Allow any user to create login credentials from the Sign In screen</span>
+          </label>
+          <div class="grid-2" style="align-items:end;">
+            <div>
+              <label>Optional Invite Code ${regCfg.requires_invite_code ? "(currently required — enter new code to replace)" : "(leave blank for open signup)"}</label>
+              <input id="adm-invite-code" type="text" placeholder="e.g. UPGRAD2026" />
+            </div>
+            <div class="btn-row">
+              <button type="submit" class="btn btn-primary btn-sm">💾 Save Registration Settings</button>
+              ${regCfg.requires_invite_code ? `<button type="button" id="adm-clear-invite" class="btn btn-sm">🗑️ Remove Invite Code</button>` : ""}
+            </div>
+          </div>
+        </form>
+      </div>
+
       <div class="grid-2">
         <div class="card">
           <h3>➕ Create Faculty / Admin Account</h3>
@@ -1867,6 +1939,35 @@ async function renderAdminPage() {
         if (btn) btn.disabled = false;
       }
     };
+  }
+
+  if (isAdmin && $("adm-reg-form")) {
+    $("adm-reg-form").onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        await api("/api/admin/registration-settings", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            allow_self_signup: $("adm-self-signup").checked,
+            invite_code: $("adm-invite-code").value.trim() || null,
+          }),
+        });
+        toast("Registration settings updated!");
+        renderAdminPage();
+      } catch (err) { toast(err.message, "error"); }
+    };
+    if ($("adm-clear-invite")) {
+      $("adm-clear-invite").onclick = async () => {
+        await api("/api/admin/registration-settings", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ clear_invite_code: true }),
+        });
+        toast("Invite code removed — signup is open.");
+        renderAdminPage();
+      };
+    }
   }
 
   if (isAdmin && $("adm-create-form")) {

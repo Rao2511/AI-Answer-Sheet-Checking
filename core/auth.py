@@ -312,3 +312,68 @@ def ensure_admin_from_env() -> bool:
     create_user(u, p, name, email=email, role="admin")
     return True
 
+
+_REG_SETTINGS_KEY = "auth_registration_settings_v1"
+
+
+def get_registration_settings(include_secret: bool = False) -> Dict[str, Any]:
+    """
+    Returns universal self-registration settings:
+      - allow_self_signup (bool, defaults to True so any user can create login credentials)
+      - requires_invite_code (bool)
+      - invite_code (str, masked unless include_secret=True)
+    """
+    import json
+    from core.database import get_setting
+
+    cfg: Dict[str, Any] = {
+        "allow_self_signup": True,
+        "invite_code": "",
+        "requires_invite_code": False,
+    }
+    raw = get_setting(_REG_SETTINGS_KEY)
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                if "allow_self_signup" in parsed:
+                    cfg["allow_self_signup"] = bool(parsed["allow_self_signup"])
+                if isinstance(parsed.get("invite_code"), str):
+                    cfg["invite_code"] = parsed["invite_code"].strip()
+        except Exception:
+            pass
+
+    cfg["requires_invite_code"] = bool(cfg["invite_code"])
+    if not include_secret:
+        cfg["invite_code"] = ""
+    return cfg
+
+
+def save_registration_settings(
+    allow_self_signup: Optional[bool] = None,
+    invite_code: Optional[str] = None,
+    clear_invite_code: bool = False,
+) -> Dict[str, Any]:
+    """Persists universal self-registration policy in app_settings."""
+    import json
+    from core.database import save_setting
+
+    cur = get_registration_settings(include_secret=True)
+    if allow_self_signup is not None:
+        cur["allow_self_signup"] = bool(allow_self_signup)
+    if clear_invite_code:
+        cur["invite_code"] = ""
+    elif invite_code is not None and invite_code.strip():
+        cur["invite_code"] = invite_code.strip()
+
+    save_setting(
+        _REG_SETTINGS_KEY,
+        json.dumps(
+            {
+                "allow_self_signup": cur["allow_self_signup"],
+                "invite_code": cur["invite_code"],
+            }
+        ),
+    )
+    return get_registration_settings(include_secret=False)
+
