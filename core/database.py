@@ -303,6 +303,24 @@ def init_db():
             """
         )
 
+        cursor.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS activity_log (
+                id {pk_auto},
+                username TEXT NOT NULL,
+                full_name TEXT,
+                user_role TEXT,
+                action TEXT NOT NULL,
+                target TEXT,
+                session_id TEXT,
+                details TEXT,
+                status TEXT NOT NULL DEFAULT 'ok',
+                ip_address TEXT,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+
         # Lightweight migrations for older SQLite/Postgres databases
         if pg:
             cursor.execute(
@@ -329,6 +347,8 @@ def init_db():
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_batch_jobs_session ON batch_jobs(session_id);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_calibration_subject ON calibration_examples(subject);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_activity_log_created ON activity_log(created_at DESC);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_activity_log_user ON activity_log(username);")
         conn.commit()
 
 
@@ -1221,5 +1241,141 @@ def clear_calibration_examples() -> int:
         _exec(cursor, "DELETE FROM calibration_examples", (), pg=pg)
         conn.commit()
         return int(cursor.rowcount or 0)
+
+
+# ─── Member Activity Audit Log ───────────────────────────────────────────────
+
+def log_user_activity(
+    username: str,
+    action: str,
+    full_name: str = "",
+    user_role: str = "",
+    target: str = "",
+    session_id: str = "",
+    details: str = "",
+    status: str = "ok",
+    ip_address: str = "",
+) -> None:
+    """Records a member activity event in PostgreSQL or SQLite (best-effort, non-blocking)."""
+    try:
+        init_db()
+        clean_user = (username or "unknown").strip().lower() or "unknown"
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with get_connection() as (conn, pg):
+            cursor = conn.cursor()
+            _exec(
+                cursor,
+                """
+                INSERT INTO activity_log (
+                    username, full_name, user_role, action, target, session_id,
+                    details, status, ip_address, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    clean_user,
+                    (full_name or "").strip(),
+                    (user_role or "").strip(),
+                    (action or "").strip(),
+                    (target or "").strip()[:240],
+                    (session_id or "").strip(),
+                    (details or "").strip()[:800],
+                    (status or "ok").strip(),
+                    (ip_address or "").strip()[:80],
+                    now,
+                ),
+                pg=pg,
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def list_user_activity(
+    username: Optional[str] = None,
+    action: Optional[str] = None,
+    session_id: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: int = 200,
+) -> List[Dict[str, Any]]:
+    """Returns member activity log entries matching optional filters, newest first."""
+    init_db()
+    lim = max(1, min(1000, int(limit or 200)))
+    clauses = []
+    params: List[Any] = []
+
+    if username and username.strip():
+        clauses.append("LOWER(username) = ?")
+        params.append(username.strip().lower())
+    if action and action.strip():
+        clauses.append("LOWER(action) LIKE ?")
+        params.append(f"{action.strip().lower()}%")
+    if session_id and session_id.strip():
+        clauses.append("session_id = ?")
+        params.append(session_id.strip())
+    if search and search.strip():
+        q = f"%{search.strip().lower()}%"
+        clauses.append(
+            "(LOWER(username) LIKE ? OR LOWER(full_name) LIKE ? OR LOWER(action) LIKE ? "
+            "OR LOWER(target) LIKE ? OR LOWER(details) LIKE ?)"
+        )
+        params.extend([q, q, q, q, q])
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    sql = f"""
+        SELECT id, username, full_name, user_role, action, target, session_id,
+               details, status, ip_address, created_at
+        FROM activity_log
+        {where_sql}
+        ORDER BY id DESC
+        LIMIT ?
+    """
+    params.append(lim)
+
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(cursor, sql, tuple(params), pg=pg)
+        return [dict(r) for r in cursor.fetchall()]
+
+
+def get_member_activity_summary() -> List[Dict[str, Any]]:
+    """Returns per-member aggregated activity counts and most recent action."""
+    init_db()
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(
+            cursor,
+            """
+            SELECT username,
+                   MAX(full_name) AS full_name,
+                   MAX(user_role) AS user_role,
+                   COUNT(*) AS total_actions,
+                   MAX(created_at) AS last_active_at
+            FROM activity_log
+            GROUP BY username
+            ORDER BY last_active_at DESC
+            """,
+            (),
+            pg=pg,
+        )
+        summary = [dict(r) for r in cursor.fetchall()]
+
+        # Attach last action string for quick glance
+        for rec in summary:
+            _exec(
+                cursor,
+                "SELECT action, target FROM activity_log WHERE username = ? ORDER BY id DESC LIMIT 1",
+                (rec["username"],),
+                pg=pg,
+            )
+            last_row = cursor.fetchone()
+            if last_row:
+                rec["last_action"] = last_row["action"]
+                rec["last_target"] = last_row["target"] or ""
+            else:
+                rec["last_action"] = ""
+                rec["last_target"] = ""
+    return summary
+
 
 

@@ -21,7 +21,12 @@ from core.auth import (
     update_user_password,
     update_user_profile,
 )
-from core.database import get_database_stats, get_recent_review_logs
+from core.database import (
+    get_database_stats,
+    get_member_activity_summary,
+    get_recent_review_logs,
+    list_user_activity,
+)
 
 
 def render_admin_page():
@@ -103,6 +108,26 @@ def render_admin_page():
         st.info(f"Signed in via `{auth_mode}` mode. Profile editing is managed by your identity provider.")
 
     if not is_admin:
+        my_logs = list_user_activity(username=uname, limit=40)
+        st.divider()
+        st.subheader("📜 My Recent Activity")
+        if not my_logs:
+            st.info("No activity recorded yet.")
+        else:
+            st.dataframe(
+                [
+                    {
+                        "Time (UTC)": (r["created_at"] or "")[:19].replace("T", " "),
+                        "Action": r["action"],
+                        "Target": r["target"] or "—",
+                        "Session": r["session_id"] or "—",
+                        "Status": r["status"],
+                    }
+                    for r in my_logs
+                ],
+                hide_index=True,
+                use_container_width=True,
+            )
         return
 
     st.divider()
@@ -117,8 +142,8 @@ def render_admin_page():
     m5.metric("Registered Users", len(users))
 
     st.divider()
-    tab_users, tab_add, tab_audit = st.tabs(
-        ["👥 Manage Faculty Accounts", "➕ Create Account", "📜 Global Audit Trail"]
+    tab_users, tab_add, tab_activity, tab_audit = st.tabs(
+        ["👥 Manage Faculty Accounts", "➕ Create Account", "📊 Member Activity Logs", "📜 Review Audit Trail"]
     )
 
     with tab_users:
@@ -220,6 +245,76 @@ def render_admin_page():
                     st.rerun()
                 except Exception as e:
                     st.error(str(e))
+
+    with tab_activity:
+        import io as _io
+        import csv as _csv
+
+        summary = get_member_activity_summary()
+        if summary:
+            st.markdown("##### 👥 Member Activity Summary")
+            st.dataframe(
+                [
+                    {
+                        "Member": s["username"],
+                        "Full Name": s["full_name"] or "",
+                        "Role": s["user_role"] or "",
+                        "Total Actions": s["total_actions"],
+                        "Last Action": f"{s['last_action']} {s.get('last_target') or ''}".strip(),
+                        "Last Active (UTC)": (s["last_active_at"] or "")[:19].replace("T", " "),
+                    }
+                    for s in summary
+                ],
+                hide_index=True,
+                use_container_width=True,
+            )
+
+        f1, f2, f3 = st.columns(3)
+        member_opts = ["All"] + sorted({u["username"] for u in users} | {s["username"] for s in summary})
+        sel_member = f1.selectbox("Filter Member", member_opts, key="act_log_mem_sel")
+        sel_cat = f2.selectbox(
+            "Filter Category",
+            ["All", "auth.", "file.", "rubric.", "grading.", "review.", "export.", "accuracy.", "training.", "admin."],
+            key="act_log_cat_sel",
+        )
+        search_q = f3.text_input("Search Target / Details", key="act_log_search")
+
+        act_rows = list_user_activity(
+            username=None if sel_member == "All" else sel_member,
+            action=None if sel_cat == "All" else sel_cat,
+            search=search_q or None,
+            limit=250,
+        )
+        if not act_rows:
+            st.info("No activity recorded matching those filters.")
+        else:
+            st.dataframe(
+                [
+                    {
+                        "Time (UTC)": (r["created_at"] or "")[:19].replace("T", " "),
+                        "Member": r["username"],
+                        "Name": r["full_name"] or "",
+                        "Action": r["action"],
+                        "Target": r["target"] or "—",
+                        "Session": r["session_id"] or "—",
+                        "Status": r["status"],
+                    }
+                    for r in act_rows
+                ],
+                hide_index=True,
+                use_container_width=True,
+            )
+            cbuf = _io.StringIO()
+            cw = _csv.writer(cbuf)
+            cw.writerow(["ID", "Timestamp (UTC)", "Username", "Full Name", "Role", "Action", "Target", "Session ID", "Status", "Details"])
+            for r in act_rows:
+                cw.writerow([r["id"], r["created_at"], r["username"], r["full_name"], r["user_role"], r["action"], r["target"], r["session_id"], r["status"], r["details"]])
+            st.download_button(
+                "⬇️ Download Member Activity Log (CSV)",
+                data=cbuf.getvalue().encode("utf-8"),
+                file_name="member_activity_log.csv",
+                mime="text/csv",
+            )
 
     with tab_audit:
         logs = get_recent_review_logs(limit=100)

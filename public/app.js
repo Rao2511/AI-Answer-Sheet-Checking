@@ -1805,19 +1805,49 @@ async function renderAdminPage() {
   const isAdmin = state.user?.role === "admin";
   let users = [];
   let regCfg = { allow_self_signup: true, requires_invite_code: false };
+  let actLogs = [];
+  let memberSummary = [];
+  let myLogs = [];
+
   if (isAdmin) {
     try {
-      const data = await api("/api/admin/users");
-      users = data.users || [];
-      if (data.registration) regCfg = data.registration;
+      const [uData, aData] = await Promise.all([
+        api("/api/admin/users"),
+        api("/api/admin/activity-log?limit=200"),
+      ]);
+      users = uData.users || [];
+      if (uData.registration) regCfg = uData.registration;
+      actLogs = aData.logs || [];
+      memberSummary = aData.member_summary || [];
     } catch (err) {
       toast(err.message, "error");
     }
+  } else {
+    try {
+      myLogs = (await api("/api/auth/my-activity?limit=40")).logs || [];
+    } catch (_) {}
+  }
+
+  function renderActivityRows(logs, showUserCol = true) {
+    if (!logs.length) {
+      return `<tr><td colspan="${showUserCol ? 7 : 6}" class="muted">No activity recorded yet.</td></tr>`;
+    }
+    return logs.map((l) => `
+      <tr>
+        <td class="tiny">${esc((l.created_at || "").slice(0, 19).replace("T", " "))}</td>
+        ${showUserCol ? `<td><strong>${esc(l.username)}</strong><br/><span class="muted tiny">${esc(l.full_name || l.user_role || "")}</span></td>` : ""}
+        <td><code>${esc(l.action)}</code></td>
+        <td>${esc(l.target || "—")}</td>
+        <td class="tiny"><code>${esc(l.session_id || "—")}</code></td>
+        <td><span class="score-pill ${l.status === "ok" ? "score-high" : "score-low"}">${esc(l.status || "ok")}</span></td>
+        <td class="tiny muted">${esc(l.ip_address || "—")}</td>
+      </tr>
+    `).join("");
   }
 
   $("page-container").innerHTML = `
     <div class="page-header">
-      <h1>${isAdmin ? "👑 Admin Profile &amp; User Management" : "👤 My Profile &amp; Security"}</h1>
+      <h1>${isAdmin ? "👑 Admin Profile &amp; Member Activity Logs" : "👤 My Profile &amp; Security"}</h1>
     </div>
 
     <div class="grid-2">
@@ -1856,7 +1886,15 @@ async function renderAdminPage() {
       </div>
     </div>
 
-    ${isAdmin ? `
+    ${!isAdmin ? `
+      <div class="card">
+        <h3>📜 My Recent Activity</h3>
+        <table>
+          <thead><tr><th>Time (UTC)</th><th>Action</th><th>Target</th><th>Session</th><th>Status</th><th>IP</th></tr></thead>
+          <tbody>${renderActivityRows(myLogs, false)}</tbody>
+        </table>
+      </div>
+    ` : `
       <div class="card">
         <h3>🌐 Universal Login &amp; Self-Registration Settings</h3>
         <p class="muted" style="margin-top:0;">Control whether anyone visiting the login portal can create their own faculty login credentials.</p>
@@ -1876,6 +1914,68 @@ async function renderAdminPage() {
             </div>
           </div>
         </form>
+      </div>
+
+      <div class="card">
+        <h3>👥 Member Activity Summary (${memberSummary.length} active member(s))</h3>
+        <table>
+          <thead><tr><th>Member</th><th>Role</th><th>Total Actions</th><th>Last Action</th><th>Last Active (UTC)</th></tr></thead>
+          <tbody>
+            ${memberSummary.length ? memberSummary.map((m) => `
+              <tr>
+                <td><strong>${esc(m.username)}</strong><br/><span class="muted tiny">${esc(m.full_name || "")}</span></td>
+                <td>${esc(m.user_role || "—")}</td>
+                <td><strong>${m.total_actions}</strong></td>
+                <td><code>${esc(m.last_action || "—")}</code> <span class="muted tiny">${esc(m.last_target || "")}</span></td>
+                <td class="tiny">${esc((m.last_active_at || "").slice(0, 19).replace("T", " "))}</td>
+              </tr>
+            `).join("") : `<tr><td colspan="5" class="muted">No member activity recorded yet.</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+          <h3 style="margin:0;">📜 Live Member Activity Audit Log (<span id="act-count">${actLogs.length}</span> events)</h3>
+          <div class="btn-row">
+            <button type="button" id="act-refresh" class="btn btn-sm">🔄 Refresh</button>
+            <button type="button" id="act-export" class="btn btn-sm">⬇️ Export CSV</button>
+          </div>
+        </div>
+        <div class="grid-3" style="margin-bottom:12px;">
+          <div>
+            <label>Filter by Member</label>
+            <select id="act-filter-user">
+              <option value="">All Members</option>
+              ${Array.from(new Set([...users.map((u) => u.username), ...memberSummary.map((m) => m.username)])).filter(Boolean).map((u) => `<option value="${esc(u)}">${esc(u)}</option>`).join("")}
+            </select>
+          </div>
+          <div>
+            <label>Filter by Action Category</label>
+            <select id="act-filter-action">
+              <option value="">All Actions</option>
+              <option value="auth.">Authentication (login/register/pw)</option>
+              <option value="file.">Files &amp; OCR</option>
+              <option value="rubric.">Rubric Parsing &amp; Edits</option>
+              <option value="grading.">Auto-Grading</option>
+              <option value="review.">Manual Review Overrides</option>
+              <option value="export.">Downloads &amp; Exports</option>
+              <option value="accuracy.">Accuracy Benchmark</option>
+              <option value="training.">Model Training &amp; Calibration</option>
+              <option value="admin.">Admin Governance</option>
+            </select>
+          </div>
+          <div>
+            <label>Search Details / Target</label>
+            <input id="act-filter-search" type="text" placeholder="Search username, file, action..." />
+          </div>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead><tr><th>Time (UTC)</th><th>Member</th><th>Action</th><th>Target</th><th>Session</th><th>Status</th><th>IP</th></tr></thead>
+            <tbody id="act-log-tbody">${renderActivityRows(actLogs, true)}</tbody>
+          </table>
+        </div>
       </div>
 
       <div class="grid-2">
@@ -1907,7 +2007,7 @@ async function renderAdminPage() {
           </table>
         </div>
       </div>
-    ` : ""}
+    `}
   `;
 
   if ($("prof-pw-form")) {
@@ -1939,6 +2039,35 @@ async function renderAdminPage() {
         if (btn) btn.disabled = false;
       }
     };
+  }
+
+  async function refreshActivityTable() {
+    const qs = new URLSearchParams({ limit: "250" });
+    if ($("act-filter-user")?.value) qs.set("username", $("act-filter-user").value);
+    if ($("act-filter-action")?.value) qs.set("action", $("act-filter-action").value);
+    if ($("act-filter-search")?.value?.trim()) qs.set("search", $("act-filter-search").value.trim());
+    try {
+      const r = await api(`/api/admin/activity-log?${qs.toString()}`);
+      const rows = r.logs || [];
+      if ($("act-log-tbody")) $("act-log-tbody").innerHTML = renderActivityRows(rows, true);
+      if ($("act-count")) $("act-count").textContent = String(rows.length);
+    } catch (err) { toast(err.message, "error"); }
+  }
+
+  if (isAdmin) {
+    if ($("act-refresh")) $("act-refresh").onclick = refreshActivityTable;
+    if ($("act-filter-user")) $("act-filter-user").onchange = refreshActivityTable;
+    if ($("act-filter-action")) $("act-filter-action").onchange = refreshActivityTable;
+    if ($("act-filter-search")) $("act-filter-search").oninput = refreshActivityTable;
+    if ($("act-export")) {
+      $("act-export").onclick = () => {
+        const qs = new URLSearchParams({ limit: "1000" });
+        if ($("act-filter-user")?.value) qs.set("username", $("act-filter-user").value);
+        if ($("act-filter-action")?.value) qs.set("action", $("act-filter-action").value);
+        if ($("act-filter-search")?.value?.trim()) qs.set("search", $("act-filter-search").value.trim());
+        window.location.href = `/api/admin/activity-log/export?${qs.toString()}`;
+      };
+    }
   }
 
   if (isAdmin && $("adm-reg-form")) {

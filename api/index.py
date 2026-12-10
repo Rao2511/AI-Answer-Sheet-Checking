@@ -3,6 +3,7 @@ FastAPI backend entry point for Vercel Serverless deployment.
 Exposes all Answer Sheet Grader core capabilities over REST endpoints.
 """
 import base64
+import csv
 import hashlib
 import hmac
 import io
@@ -25,7 +26,7 @@ try:
 except Exception:
     pass
 
-from fastapi import Cookie, Depends, FastAPI, File, Form, HTTPException, Response, UploadFile
+from fastapi import Cookie, Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
@@ -66,13 +67,16 @@ try:
         get_database_backend,
         get_database_stats,
         get_files_for_session,
+        get_member_activity_summary,
         get_review_log,
         get_saved_api_key,
         get_setting,
         init_db,
         list_all_sessions,
         list_calibration_examples,
+        list_user_activity,
         load_full_session,
+        log_user_activity,
         save_api_key,
         save_file,
         save_or_update_session,
@@ -385,8 +389,17 @@ def auth_me(grader_auth_token: Optional[str] = Cookie(default=None)):
     }
 
 
+def _client_ip(request: Optional[Request]) -> str:
+    if request is None:
+        return ""
+    fwd = request.headers.get("x-forwarded-for", "")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else ""
+
+
 @app.post("/api/auth/setup-admin")
-def setup_admin(req: SetupAdminReq, response: Response):
+def setup_admin(req: SetupAdminReq, response: Response, request: Request):
     init_db()
     if count_users() > 0:
         raise HTTPException(status_code=400, detail="Admin account already exists. Please sign in.")
@@ -402,11 +415,16 @@ def setup_admin(req: SetupAdminReq, response: Response):
         raise HTTPException(status_code=400, detail=str(e))
 
     _issue_session_cookie(response, profile)
+    log_user_activity(
+        profile["username"], "auth.setup_admin",
+        full_name=profile.get("full_name", ""), user_role="admin",
+        details="Initial administrator created", ip_address=_client_ip(request),
+    )
     return {"user": profile}
 
 
 @app.post("/api/auth/register")
-def register_user(req: RegisterReq, response: Response):
+def register_user(req: RegisterReq, response: Response, request: Request):
     """Universal self-service login credential creation endpoint."""
     init_db()
     reg_cfg = get_registration_settings(include_secret=True)
@@ -422,6 +440,10 @@ def register_user(req: RegisterReq, response: Response):
             expected = reg_cfg.get("invite_code") or ""
             provided = (req.invite_code or "").strip()
             if not provided or not hmac.compare_digest(provided, expected):
+                log_user_activity(
+                    req.username or "guest", "auth.register",
+                    details="Invalid invite code", status="error", ip_address=_client_ip(request),
+                )
                 raise HTTPException(status_code=403, detail="Invalid or missing registration invite code.")
 
     assigned_role = "admin" if user_count == 0 else "faculty"
@@ -437,11 +459,16 @@ def register_user(req: RegisterReq, response: Response):
         raise HTTPException(status_code=400, detail=str(e))
 
     _issue_session_cookie(response, profile)
+    log_user_activity(
+        profile["username"], "auth.register",
+        full_name=profile.get("full_name", ""), user_role=assigned_role,
+        details="Self-registered account", ip_address=_client_ip(request),
+    )
     return {"user": profile}
 
 
 @app.post("/api/auth/login")
-def login(req: LoginReq, response: Response):
+def login(req: LoginReq, response: Response, request: Request):
     init_db()
     app_pw = (os.getenv("APP_PASSWORD") or "").strip()
     user_profile = None
@@ -455,20 +482,37 @@ def login(req: LoginReq, response: Response):
             "role": "admin",
         }
     if not user_profile:
+        log_user_activity(
+            req.username or "unknown", "auth.login_failed",
+            details="Invalid credentials or disabled account", status="error",
+            ip_address=_client_ip(request),
+        )
         raise HTTPException(status_code=401, detail="Invalid username or password.")
 
     _issue_session_cookie(response, user_profile)
+    log_user_activity(
+        user_profile["username"], "auth.login",
+        full_name=user_profile.get("full_name", ""), user_role=user_profile.get("role", "faculty"),
+        details="Signed in", ip_address=_client_ip(request),
+    )
     return {"user": user_profile}
 
 
 @app.post("/api/auth/logout")
-def logout(response: Response):
+def logout(response: Response, request: Request, grader_auth_token: Optional[str] = Cookie(default=None)):
+    u = _verify_token(grader_auth_token)
+    if u:
+        log_user_activity(
+            u.get("username", "unknown"), "auth.logout",
+            full_name=u.get("full_name", ""), user_role=u.get("role", ""),
+            details="Signed out", ip_address=_client_ip(request),
+        )
     response.delete_cookie(_COOKIE_NAME)
     return {"ok": True}
 
 
 @app.post("/api/auth/change-password")
-def change_password(req: ChangePasswordReq, user: Dict[str, Any] = Depends(_current_user)):
+def change_password(req: ChangePasswordReq, request: Request, user: Dict[str, Any] = Depends(_current_user)):
     uname = (user.get("username") or "").strip().lower()
     if not get_user(uname):
         raise HTTPException(
@@ -477,17 +521,69 @@ def change_password(req: ChangePasswordReq, user: Dict[str, Any] = Depends(_curr
         )
     try:
         change_own_password(uname, req.current_password, req.new_password)
+        log_user_activity(
+            uname, "auth.change_password",
+            full_name=user.get("full_name", ""), user_role=user.get("role", ""),
+            details="Password updated", ip_address=_client_ip(request),
+        )
         return {"ok": True, "message": "Password updated successfully."}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 
-# ─── Admin Users ─────────────────────────────────────────────────────────────
+@app.get("/api/auth/my-activity")
+def my_activity(limit: int = 50, user: Dict[str, Any] = Depends(_current_user)):
+    return {"logs": list_user_activity(username=user.get("username"), limit=limit)}
+
+
+# ─── Admin Users & Member Activity Logs ──────────────────────────────────────
 
 def _require_admin(user: Dict[str, Any] = Depends(_current_user)) -> Dict[str, Any]:
     if user.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Admin role required.")
     return user
+
+
+@app.get("/api/admin/activity-log")
+def admin_activity_log(
+    username: Optional[str] = None,
+    action: Optional[str] = None,
+    session_id: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: int = 200,
+    user: Dict[str, Any] = Depends(_require_admin),
+):
+    return {
+        "logs": list_user_activity(
+            username=username, action=action, session_id=session_id, search=search, limit=limit,
+        ),
+        "member_summary": get_member_activity_summary(),
+    }
+
+
+@app.get("/api/admin/activity-log/export")
+def admin_export_activity_log(
+    username: Optional[str] = None,
+    action: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: int = 1000,
+    user: Dict[str, Any] = Depends(_require_admin),
+):
+    rows = list_user_activity(username=username, action=action, search=search, limit=limit)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["ID", "Timestamp (UTC)", "Username", "Full Name", "Role", "Action", "Target", "Session ID", "Status", "IP Address", "Details"])
+    for r in rows:
+        writer.writerow([
+            r.get("id", ""), r.get("created_at", ""), r.get("username", ""), r.get("full_name", ""),
+            r.get("user_role", ""), r.get("action", ""), r.get("target", ""), r.get("session_id", ""),
+            r.get("status", ""), r.get("ip_address", ""), r.get("details", ""),
+        ])
+    return StreamingResponse(
+        io.BytesIO(buf.getvalue().encode("utf-8")),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="member_activity_log.csv"'},
+    )
 
 
 @app.get("/api/admin/users")
@@ -1252,6 +1348,119 @@ def serve_spa_assets(full_path: str):
     if candidate.startswith(_PUBLIC_DIR) and os.path.isfile(candidate):
         return FileResponse(candidate)
     return FileResponse(os.path.join(_PUBLIC_DIR, "index.html"), media_type="text/html")
+
+
+def _classify_activity(method: str, path: str) -> Optional[tuple]:
+    """Maps mutating/export API calls into (action, session_id, target) for member activity logging."""
+    if not path.startswith("/api/"):
+        return None
+    skip_exact = {
+        "/api/health", "/api/auth/me", "/api/auth/login", "/api/auth/register",
+        "/api/auth/setup-admin", "/api/auth/logout", "/api/auth/change-password",
+        "/api/auth/my-activity", "/api/admin/activity-log", "/api/ai/models",
+    }
+    if path in skip_exact:
+        return None
+    if "/question-crop/" in path:
+        return None
+    if method == "GET" and not (
+        "/download/" in path or path.startswith("/api/training/export/") or path == "/api/admin/activity-log/export"
+    ):
+        return None
+
+    parts = [p for p in path.split("/") if p]  # ['api', ...]
+    sid = ""
+    if len(parts) >= 3 and parts[1] == "sessions" and not parts[2].startswith("download"):
+        sid = parts[2]
+
+    if path == "/api/sessions" and method == "POST":
+        return ("session.create", "", "Exam Session")
+    if len(parts) == 3 and parts[1] == "sessions" and method == "DELETE":
+        return ("session.delete", sid, f"Session {sid}")
+    if len(parts) >= 4 and parts[1] == "sessions" and parts[3] == "files":
+        if "preview-ocr" in path:
+            return ("file.preview_ocr", sid, "Handwriting OCR Preview")
+        if method == "POST":
+            return ("file.upload", sid, "Uploaded Document")
+        if method == "DELETE":
+            return ("file.delete", sid, "/".join(parts[4:]))
+    if path.endswith("/parse-rubric"):
+        return ("rubric.parse", sid, "Parse Rubric & Paper")
+    if path.endswith("/rubric") and method == "PUT":
+        return ("rubric.update", sid, "Edit Rubric")
+    if path.endswith("/grade-student"):
+        return ("grading.grade_student", sid, "Grade Answer Sheet")
+    if path.endswith("/recalculate-total"):
+        return ("grading.recalculate_total", sid, "Recalculate Exam Total")
+    if len(parts) >= 4 and parts[3] == "students" and method == "DELETE":
+        return ("report.delete_student" if len(parts) > 4 else "report.delete_all", sid, parts[4] if len(parts) > 4 else "All Reports")
+    if path.endswith("/review") and method == "POST":
+        return ("review.override", sid, "Manual Review Override")
+    if path.endswith("/accuracy") and method == "POST":
+        return ("accuracy.benchmark", sid, "AI vs Teacher Benchmark")
+    if "/download/" in path:
+        kind = parts[-2] if len(parts) >= 5 and parts[-1].isdigit() else parts[-1]
+        return (f"export.{kind}", sid, f"Download {kind}")
+    if path.startswith("/api/settings/api-key"):
+        act = "settings.save_api_key" if method == "POST" else "settings.clear_api_key"
+        return (act, "", parts[-1] if len(parts) > 3 else "AI Key")
+    if path == "/api/ai/test":
+        return ("ai.test_connection", "", "Test AI Connection")
+    if path.startswith("/api/training/"):
+        if "sync" in path:
+            return ("training.sync_calibration", parts[-1], "Sync Calibration")
+        if "calibration" in path:
+            return ("training.add_calibration" if method == "POST" else "training.delete_calibration", "", parts[-1])
+        if "config" in path:
+            return ("training.update_config", "", "Model Training Config")
+        if "test-endpoint" in path:
+            return ("training.test_endpoint", "", "Test Custom Endpoint")
+        if "export" in path:
+            return ("training.export", "", parts[-1])
+    if path.startswith("/api/admin/"):
+        if path == "/api/admin/activity-log/export":
+            return ("admin.export_activity_log", "", "CSV Export")
+        if path == "/api/admin/registration-settings":
+            return ("admin.update_registration_settings", "", "Registration Policy")
+        if path == "/api/admin/users":
+            return ("admin.create_user", "", "Create Member")
+        if path.startswith("/api/admin/users/"):
+            return ("admin.update_user", "", parts[-1])
+
+    return (f"{method.lower()}.{parts[1] if len(parts) > 1 else 'api'}", sid, path)
+
+
+@app.middleware("http")
+async def _member_activity_middleware(request: Request, call_next):
+    response = await call_next(request)
+    if _IMPORT_ERROR:
+        return response
+    info = _classify_activity(request.method, request.url.path)
+    if info is None:
+        return response
+
+    action, sid, target = info
+    token = request.cookies.get(_COOKIE_NAME)
+    user = _verify_token(token)
+    if not user and os.getenv("ALLOW_NO_PASSWORD", "").strip() == "1":
+        user = {"username": "local", "full_name": "Local Faculty", "role": "admin"}
+
+    uname = user.get("username", "anonymous") if user else "anonymous"
+    fname = user.get("full_name", "") if user else ""
+    urole = user.get("role", "") if user else ""
+    status = "ok" if response.status_code < 400 else f"error ({response.status_code})"
+    log_user_activity(
+        username=uname,
+        action=action,
+        full_name=fname,
+        user_role=urole,
+        target=target,
+        session_id=sid,
+        details=f"{request.method} {request.url.path}",
+        status=status,
+        ip_address=_client_ip(request),
+    )
+    return response
 
 
 class _VercelPathMiddleware:

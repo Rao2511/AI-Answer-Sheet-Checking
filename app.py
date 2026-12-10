@@ -138,6 +138,7 @@ def require_login() -> bool:
         return True
 
     from core.auth import authenticate_user, count_users, create_user, ensure_admin_from_env, get_registration_settings
+    from core.database import log_user_activity
 
     ensure_admin_from_env()
     n_users = count_users()
@@ -170,6 +171,7 @@ def require_login() -> bool:
                     else:
                         try:
                             user = create_user(username, pw1, full_name, email=email, role="admin")
+                            log_user_activity(user["username"], "auth.setup_admin", full_name=user["full_name"], user_role="admin", details="Streamlit initial admin created")
                             st.session_state["authenticated"] = True
                             st.session_state["auth_mode"] = "local_accounts"
                             st.session_state["authenticated_user"] = user["full_name"]
@@ -195,6 +197,7 @@ def require_login() -> bool:
                     if submitted:
                         user = authenticate_user(username, pwd)
                         if user:
+                            log_user_activity(user["username"], "auth.login", full_name=user["full_name"], user_role=user["role"], details="Streamlit sign in")
                             st.session_state["authenticated"] = True
                             st.session_state["auth_mode"] = "local_accounts"
                             st.session_state["authenticated_user"] = user["full_name"]
@@ -202,6 +205,7 @@ def require_login() -> bool:
                             st.session_state["authenticated_role"] = user["role"]
                             st.rerun()
                         else:
+                            log_user_activity(username or "unknown", "auth.login_failed", details="Streamlit invalid credentials", status="error")
                             st.error("Invalid username or password, or account is disabled.")
 
             if tab_up is not None:
@@ -221,6 +225,7 @@ def require_login() -> bool:
                             else:
                                 try:
                                     user = create_user(r_user, r_pw1, r_name, email=r_email, role="faculty")
+                                    log_user_activity(user["username"], "auth.register", full_name=user["full_name"], user_role="faculty", details="Streamlit self-registration")
                                     st.session_state["authenticated"] = True
                                     st.session_state["auth_mode"] = "local_accounts"
                                     st.session_state["authenticated_user"] = user["full_name"]
