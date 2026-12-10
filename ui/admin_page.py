@@ -9,6 +9,7 @@ Admin & Faculty Profile Page.
 import streamlit as st
 
 from core.auth import (
+    change_own_password,
     create_user,
     delete_user,
     get_user,
@@ -84,6 +85,7 @@ def render_admin_page():
         with col_pw:
             with st.form("change_pw_form"):
                 st.subheader("🔒 Change Password")
+                curr_pw = st.text_input("Current Password", type="password")
                 p1 = st.text_input("New Password (min 6 chars)", type="password")
                 p2 = st.text_input("Confirm New Password", type="password")
                 if st.form_submit_button("Update Password", use_container_width=True):
@@ -91,7 +93,7 @@ def render_admin_page():
                         st.error("Passwords do not match.")
                     else:
                         try:
-                            update_user_password(uname, p1)
+                            change_own_password(uname, curr_pw, p1)
                             st.success("✅ Password updated.")
                         except Exception as e:
                             st.error(str(e))

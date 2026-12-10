@@ -149,12 +149,48 @@ def list_users() -> List[Dict[str, Any]]:
 
 
 def update_user_password(username: str, new_password: str) -> bool:
-    """Updates a user's password."""
+    """Updates a user's password (admin reset or internal use)."""
     init_db()
     clean_user = (username or "").strip().lower()
     pw_hash = hash_password(new_password)
     with get_connection() as (conn, pg):
         cursor = conn.cursor()
+        _exec(
+            cursor,
+            "UPDATE users SET password_hash = ? WHERE username = ?",
+            (pw_hash, clean_user),
+            pg=pg,
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def change_own_password(username: str, current_password: str, new_password: str) -> bool:
+    """Verifies a registered user's current password and updates it to a new password."""
+    init_db()
+    clean_user = (username or "").strip().lower()
+    if not clean_user:
+        raise ValueError("Username is required.")
+    if not current_password:
+        raise ValueError("Current password is required.")
+
+    with get_connection() as (conn, pg):
+        cursor = conn.cursor()
+        _exec(
+            cursor,
+            "SELECT password_hash, is_active FROM users WHERE username = ?",
+            (clean_user,),
+            pg=pg,
+        )
+        row = cursor.fetchone()
+        if not row or not int(row["is_active"]):
+            raise ValueError("Account not found or disabled.")
+        if not verify_password(current_password, row["password_hash"]):
+            raise ValueError("Current password is incorrect.")
+        if new_password == current_password:
+            raise ValueError("New password must be different from your current password.")
+
+        pw_hash = hash_password(new_password)
         _exec(
             cursor,
             "UPDATE users SET password_hash = ? WHERE username = ?",

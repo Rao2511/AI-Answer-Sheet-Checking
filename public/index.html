@@ -67,7 +67,7 @@
         <button class="nav-btn" data-page="analytics"><span>📊 Class Analytics</span></button>
         <button class="nav-btn" data-page="downloads"><span>📥 Export &amp; Downloads</span></button>
         <button class="nav-btn" data-page="accuracy"><span>🎯 Accuracy Check</span></button>
-        <button class="nav-btn" data-page="admin"><span>👑 Admin Profile</span></button>
+        <button class="nav-btn" data-page="admin" id="nav-profile-btn"><span>👤 My Profile</span></button>
       </nav>
 
       <div class="sb-divider"></div>
@@ -110,7 +110,10 @@
           <strong id="sb-user-name">Faculty</strong>
           <span id="sb-user-role" class="badge">faculty</span>
         </div>
-        <button id="btn-logout" class="btn btn-sm">Logout</button>
+        <div class="btn-row" style="gap:5px; flex-wrap:nowrap;">
+          <button id="btn-open-pw" class="btn btn-sm" title="Change Password">🔑</button>
+          <button id="btn-logout" class="btn btn-sm">Logout</button>
+        </div>
       </div>
 
       <div class="sb-footer">
@@ -123,6 +126,31 @@
       <div id="global-toast" class="toast hidden"></div>
       <div id="page-container" class="page-fade"></div>
     </main>
+  </div>
+
+  <!-- Change Password Modal -->
+  <div id="pw-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-accent-bar"></div>
+      <div class="modal-head">
+        <h3>🔒 Change Password</h3>
+        <button type="button" id="pw-modal-close" class="btn btn-sm">✕</button>
+      </div>
+      <p class="muted" style="margin:0 0 12px;">Update the password for your registered account (<code id="pw-modal-user">user</code>).</p>
+      <div id="pw-modal-alert" class="alert hidden"></div>
+      <form id="pw-modal-form">
+        <label>Current Password</label>
+        <input id="pw-modal-curr" type="password" autocomplete="current-password" required />
+        <label>New Password (min 6 characters)</label>
+        <input id="pw-modal-new" type="password" autocomplete="new-password" minlength="6" required />
+        <label>Confirm New Password</label>
+        <input id="pw-modal-conf" type="password" autocomplete="new-password" minlength="6" required />
+        <div class="btn-row" style="margin-top:16px; justify-content:flex-end;">
+          <button type="button" id="pw-modal-cancel" class="btn btn-sm">Cancel</button>
+          <button type="submit" id="pw-modal-submit" class="btn btn-primary btn-sm">🔒 Update Password</button>
+        </div>
+      </form>
+    </div>
   </div>
 
   <script src="/app.js"></script>

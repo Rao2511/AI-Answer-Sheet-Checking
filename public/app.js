@@ -1,6 +1,7 @@
 /* Answer Sheet Grader — Vercel Web Client */
 const state = {
   user: null,
+  isRegisteredUser: false,
   backend: "SQLite",
   keys: { claude_saved: false, gemini_saved: false, claude_ready: false, gemini_ready: false },
   provider: "Anthropic Claude",
@@ -85,14 +86,23 @@ async function bootstrap() {
     }
 
     state.user = info.user;
+    state.isRegisteredUser = Boolean(info.is_registered_user);
     $("auth-gate").classList.add("hidden");
     $("app-shell").classList.remove("hidden");
     $("sb-user-name").textContent = state.user.full_name || state.user.username;
     $("sb-user-role").textContent = state.user.role || "faculty";
 
-    // Show/hide Admin nav button
+    // Profile nav button is visible to all users (Admin Profile for admin, My Profile for faculty)
     const adminBtn = document.querySelector('.nav-btn[data-page="admin"]');
-    if (adminBtn) adminBtn.classList.toggle("hidden", state.user.role !== "admin");
+    if (adminBtn) {
+      adminBtn.classList.remove("hidden");
+      const labelSpan = adminBtn.querySelector("span");
+      if (labelSpan) {
+        labelSpan.textContent = state.user.role === "admin" ? "👑 Admin Profile" : "👤 My Profile";
+      }
+    }
+    const openPwBtn = $("btn-open-pw");
+    if (openPwBtn) openPwBtn.classList.toggle("hidden", !state.isRegisteredUser);
 
     updateKeyStatusCaption();
     await loadSessions();
@@ -243,6 +253,74 @@ $("btn-logout").addEventListener("click", async () => {
   await api("/api/auth/logout", { method: "POST" });
   location.reload();
 });
+
+async function submitChangePassword(currentPassword, newPassword, confirmPassword) {
+  if (!currentPassword) throw new Error("Please enter your current password.");
+  if (!newPassword || newPassword.length < 6) {
+    throw new Error("New password must be at least 6 characters long.");
+  }
+  if (newPassword !== confirmPassword) {
+    throw new Error("New password and confirmation do not match.");
+  }
+  return api("/api/auth/change-password", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      current_password: currentPassword,
+      new_password: newPassword,
+    }),
+  });
+}
+
+function openPwModal() {
+  const modal = $("pw-modal");
+  if (!modal) return;
+  if ($("pw-modal-user")) $("pw-modal-user").textContent = state.user?.username || "";
+  if ($("pw-modal-alert")) $("pw-modal-alert").className = "alert hidden";
+  if ($("pw-modal-form")) $("pw-modal-form").reset();
+  modal.classList.remove("hidden");
+  if ($("pw-modal-curr")) $("pw-modal-curr").focus();
+}
+
+function closePwModal() {
+  const modal = $("pw-modal");
+  if (modal) modal.classList.add("hidden");
+}
+
+if ($("btn-open-pw")) $("btn-open-pw").addEventListener("click", openPwModal);
+if ($("pw-modal-close")) $("pw-modal-close").addEventListener("click", closePwModal);
+if ($("pw-modal-cancel")) $("pw-modal-cancel").addEventListener("click", closePwModal);
+if ($("pw-modal")) {
+  $("pw-modal").addEventListener("click", (e) => {
+    if (e.target === $("pw-modal")) closePwModal();
+  });
+}
+if ($("pw-modal-form")) {
+  $("pw-modal-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const alertEl = $("pw-modal-alert");
+    const submitBtn = $("pw-modal-submit");
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await submitChangePassword(
+        $("pw-modal-curr").value,
+        $("pw-modal-new").value,
+        $("pw-modal-conf").value
+      );
+      closePwModal();
+      toast("Password updated successfully!");
+    } catch (err) {
+      if (alertEl) {
+        alertEl.textContent = err.message;
+        alertEl.className = "alert alert-error";
+      } else {
+        toast(err.message, "error");
+      }
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+}
 
 const _provRadios = $("provider-radios");
 if (_provRadios) {
@@ -1225,78 +1303,156 @@ function renderAccuracyPage() {
   };
 }
 
-// ─── 9. Admin Profile ────────────────────────────────────────────────────────
+// ─── 9. My Profile & Admin User Management ───────────────────────────────────
 
 async function renderAdminPage() {
-  if (state.user?.role !== "admin") {
-    $("page-container").innerHTML = `<div class="alert alert-error">Admin role required.</div>`;
-    return;
+  const isAdmin = state.user?.role === "admin";
+  let users = [];
+  if (isAdmin) {
+    try {
+      const data = await api("/api/admin/users");
+      users = data.users || [];
+    } catch (err) {
+      toast(err.message, "error");
+    }
   }
-  const data = await api("/api/admin/users");
-  const users = data.users || [];
 
   $("page-container").innerHTML = `
-    <div class="page-header"><h1>👑 Admin Profile & User Management</h1></div>
+    <div class="page-header">
+      <h1>${isAdmin ? "👑 Admin Profile &amp; User Management" : "👤 My Profile &amp; Security"}</h1>
+    </div>
+
     <div class="grid-2">
       <div class="card">
-        <h3>➕ Create Faculty / Admin Account</h3>
-        <form id="adm-create-form">
-          <label>Full Name</label><input id="adm-name" required />
-          <label>Username</label><input id="adm-user" required />
-          <label>Email</label><input id="adm-email" type="email" />
-          <label>Role</label><select id="adm-role"><option value="faculty">faculty</option><option value="admin">admin</option></select>
-          <label>Password (min 6 chars)</label><input id="adm-pass" type="password" required />
-          <button type="submit" class="btn btn-primary" style="margin-top:12px;">Create Account</button>
-        </form>
+        <h3>👤 Account Details</h3>
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:10px;">
+          <div>
+            <div style="font-size:1.12rem; font-weight:800;">${esc(state.user?.full_name || state.user?.username || "User")}</div>
+            <div class="muted" style="margin-top:3px;">Username: <code>${esc(state.user?.username || "—")}</code></div>
+          </div>
+          <span class="badge">${esc(state.user?.role || "faculty")}</span>
+        </div>
+        <p class="muted" style="margin:0;">
+          Database backend: <strong>${esc(state.backend)}</strong>
+        </p>
       </div>
+
       <div class="card">
-        <h3>👥 Registered Accounts (${users.length})</h3>
-        <table>
-          <thead><tr><th>User</th><th>Role</th><th>Status</th><th>Action</th></tr></thead>
-          <tbody>
-            ${users.map((u) => `
-              <tr>
-                <td><strong>${esc(u.username)}</strong><br/><span class="muted tiny">${esc(u.full_name)}</span></td>
-                <td>${esc(u.role)}</td>
-                <td>${u.is_active ? "Active" : "Disabled"}</td>
-                <td><button class="btn btn-sm btn-toggle-u" data-u="${esc(u.username)}" data-act="${u.is_active ? 0 : 1}">${u.is_active ? "Disable" : "Enable"}</button></td>
-              </tr>
-            `).join("")}
-          </tbody>
-        </table>
+        <h3>🔒 Change Password</h3>
+        ${state.isRegisteredUser ? `
+          <div id="prof-pw-alert" class="alert hidden"></div>
+          <form id="prof-pw-form">
+            <label>Current Password</label>
+            <input id="prof-pw-curr" type="password" autocomplete="current-password" required />
+            <label>New Password (min 6 characters)</label>
+            <input id="prof-pw-new" type="password" autocomplete="new-password" minlength="6" required />
+            <label>Confirm New Password</label>
+            <input id="prof-pw-conf" type="password" autocomplete="new-password" minlength="6" required />
+            <button type="submit" id="prof-pw-submit" class="btn btn-primary" style="margin-top:12px;">🔒 Update Password</button>
+          </form>
+        ` : `
+          <div class="alert alert-warn" style="margin:0;">
+            Signed in with shared/local bypass mode. Password changes are only available for registered user accounts.
+          </div>
+        `}
       </div>
     </div>
+
+    ${isAdmin ? `
+      <div class="grid-2">
+        <div class="card">
+          <h3>➕ Create Faculty / Admin Account</h3>
+          <form id="adm-create-form">
+            <label>Full Name</label><input id="adm-name" required />
+            <label>Username</label><input id="adm-user" required />
+            <label>Email</label><input id="adm-email" type="email" />
+            <label>Role</label><select id="adm-role"><option value="faculty">faculty</option><option value="admin">admin</option></select>
+            <label>Password (min 6 chars)</label><input id="adm-pass" type="password" required />
+            <button type="submit" class="btn btn-primary" style="margin-top:12px;">Create Account</button>
+          </form>
+        </div>
+        <div class="card">
+          <h3>👥 Registered Accounts (${users.length})</h3>
+          <table>
+            <thead><tr><th>User</th><th>Role</th><th>Status</th><th>Action</th></tr></thead>
+            <tbody>
+              ${users.map((u) => `
+                <tr>
+                  <td><strong>${esc(u.username)}</strong><br/><span class="muted tiny">${esc(u.full_name)}</span></td>
+                  <td>${esc(u.role)}</td>
+                  <td>${u.is_active ? "Active" : "Disabled"}</td>
+                  <td><button class="btn btn-sm btn-toggle-u" data-u="${esc(u.username)}" data-act="${u.is_active ? 0 : 1}">${u.is_active ? "Disable" : "Enable"}</button></td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    ` : ""}
   `;
 
-  $("adm-create-form").onsubmit = async (e) => {
-    e.preventDefault();
-    try {
-      await api("/api/admin/users", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          full_name: $("adm-name").value,
-          username: $("adm-user").value,
-          email: $("adm-email").value,
-          role: $("adm-role").value,
-          password: $("adm-pass").value,
-        }),
-      });
-      toast("Account created!");
-      renderAdminPage();
-    } catch (err) { toast(err.message, "error"); }
-  };
-
-  document.querySelectorAll(".btn-toggle-u").forEach((b) => {
-    b.onclick = async () => {
-      await api(`/api/admin/users/${encodeURIComponent(b.dataset.u)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ is_active: b.dataset.act === "1" }),
-      });
-      renderAdminPage();
+  if ($("prof-pw-form")) {
+    $("prof-pw-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const alertEl = $("prof-pw-alert");
+      const btn = $("prof-pw-submit");
+      if (btn) btn.disabled = true;
+      try {
+        await submitChangePassword(
+          $("prof-pw-curr").value,
+          $("prof-pw-new").value,
+          $("prof-pw-conf").value
+        );
+        $("prof-pw-form").reset();
+        if (alertEl) {
+          alertEl.textContent = "Password updated successfully.";
+          alertEl.className = "alert alert-ok";
+        }
+        toast("Password updated successfully!");
+      } catch (err) {
+        if (alertEl) {
+          alertEl.textContent = err.message;
+          alertEl.className = "alert alert-error";
+        } else {
+          toast(err.message, "error");
+        }
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     };
-  });
+  }
+
+  if (isAdmin && $("adm-create-form")) {
+    $("adm-create-form").onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        await api("/api/admin/users", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            full_name: $("adm-name").value,
+            username: $("adm-user").value,
+            email: $("adm-email").value,
+            role: $("adm-role").value,
+            password: $("adm-pass").value,
+          }),
+        });
+        toast("Account created!");
+        renderAdminPage();
+      } catch (err) { toast(err.message, "error"); }
+    };
+
+    document.querySelectorAll(".btn-toggle-u").forEach((b) => {
+      b.onclick = async () => {
+        await api(`/api/admin/users/${encodeURIComponent(b.dataset.u)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ is_active: b.dataset.act === "1" }),
+        });
+        renderAdminPage();
+      };
+    });
+  }
 }
 
 bootstrap();

@@ -42,8 +42,10 @@ try:
     )
     from core.auth import (
         authenticate_user,
+        change_own_password,
         count_users,
         create_user,
+        get_user,
         list_users,
         update_user_password,
         set_user_active,
@@ -186,6 +188,11 @@ class AdminUpdateUserReq(BaseModel):
     new_password: Optional[str] = None
 
 
+class ChangePasswordReq(BaseModel):
+    current_password: str
+    new_password: str
+
+
 class SaveKeyReq(BaseModel):
     provider: str
     api_key: str
@@ -273,9 +280,12 @@ def auth_me(grader_auth_token: Optional[str] = Cookie(default=None)):
     claude_ready = bool(_resolve_api_key("Anthropic Claude", "", uname)) if user else False
     gemini_ready = bool(_resolve_api_key("Google Gemini", "", uname)) if user else False
 
+    is_registered = bool(get_user(uname)) if uname else False
+
     return {
         "authenticated": bool(user),
         "user": user,
+        "is_registered_user": is_registered,
         "needs_setup": (not has_users) and (not app_pw_enabled) and (not allow_no_pw),
         "has_users": has_users,
         "app_password_enabled": app_pw_enabled,
@@ -361,6 +371,21 @@ def login(req: LoginReq, response: Response):
 def logout(response: Response):
     response.delete_cookie(_COOKIE_NAME)
     return {"ok": True}
+
+
+@app.post("/api/auth/change-password")
+def change_password(req: ChangePasswordReq, user: Dict[str, Any] = Depends(_current_user)):
+    uname = (user.get("username") or "").strip().lower()
+    if not get_user(uname):
+        raise HTTPException(
+            status_code=400,
+            detail="Password change is only available for registered user accounts.",
+        )
+    try:
+        change_own_password(uname, req.current_password, req.new_password)
+        return {"ok": True, "message": "Password updated successfully."}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 # ─── Admin Users ─────────────────────────────────────────────────────────────

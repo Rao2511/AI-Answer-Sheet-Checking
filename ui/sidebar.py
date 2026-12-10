@@ -96,6 +96,11 @@ def render_sidebar():
 
         for icon, label, page_key in NAV_ITEMS:
             is_active = current_page == page_key
+            display_label = label
+            display_icon = icon
+            if page_key == "admin_profile" and st.session_state.get("authenticated_role") != "admin":
+                display_icon = "👤"
+                display_label = "My Profile"
 
             # Badge indicator
             badge = ""
@@ -105,9 +110,9 @@ def render_sidebar():
                 badge = f"  [{session.total_students}]"
 
             if is_active:
-                btn_label = f"{icon}  {label}{badge}  ✦"
+                btn_label = f"{display_icon}  {display_label}{badge}  ✦"
             else:
-                btn_label = f"{icon}  {label}{badge}"
+                btn_label = f"{display_icon}  {display_label}{badge}"
 
             if st.button(
                 btn_label,
@@ -375,18 +380,19 @@ def render_sidebar():
 
             with st.expander("🔑 Account & Users", expanded=False):
                 from core.auth import (
+                    change_own_password,
                     create_user,
                     delete_user,
                     list_users,
                     set_user_active,
-                    update_user_password,
                 )
 
                 st.markdown("**Change My Password**")
+                curr_pw = st.text_input("Current password", type="password", key="chg_curr_pw_input")
                 new_pw = st.text_input("New password (min 6 chars)", type="password", key="chg_pw_input")
                 if st.button("Update Password", key="btn_upd_pw", use_container_width=True):
                     try:
-                        update_user_password(uname, new_pw)
+                        change_own_password(uname, curr_pw, new_pw)
                         st.success("Password updated.")
                     except Exception as e:
                         st.error(str(e))
